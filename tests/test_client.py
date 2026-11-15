@@ -11,6 +11,7 @@ from fusai_sdk.constants import (
     AckFlags,
     AckMotionFlags,
     Command,
+    CustomMessageFlag,
     Link,
     Mode,
     Owner,
@@ -28,8 +29,12 @@ from fusai_sdk.exceptions import (
 from fusai_sdk.framing import Frame, FrameDecoder, encode_frame
 from fusai_sdk.messages import (
     CustomMessage,
+    PuzzleDetail,
+    PuzzlePoint,
+    decode_puzzle_detail,
     decode_ready,
     encode_heartbeat,
+    encode_puzzle_detail,
 )
 
 
@@ -106,8 +111,39 @@ def make_motor_status(mask: int, rpm: tuple[int, int, int, int]) -> bytes:
     return encode_frame(Command.MOTOR_STATUS, struct.pack("<Bhhhh", mask, *rpm))
 
 
-def make_custom_message(text: str) -> bytes:
-    return encode_frame(Command.CUSTOM_MESSAGE, text.encode("utf-8"))
+def make_log_message(text: str) -> bytes:
+    return encode_frame(
+        Command.CUSTOM_MESSAGE,
+        bytes((int(CustomMessageFlag.LOG),)) + text.encode("utf-8"),
+    )
+
+
+def make_puzzle_request() -> bytes:
+    return encode_frame(
+        Command.CUSTOM_MESSAGE, bytes((int(CustomMessageFlag.PUZZLE_DETAIL),))
+    )
+
+
+def make_puzzle_response(detail: PuzzleDetail) -> bytes:
+    return encode_frame(
+        Command.CUSTOM_MESSAGE,
+        bytes((int(CustomMessageFlag.PUZZLE_DETAIL),)) + encode_puzzle_detail(detail),
+    )
+
+
+def make_puzzle_detail(count: int = 40) -> PuzzleDetail:
+    box = (
+        PuzzlePoint(0, 0),
+        PuzzlePoint(639, 0),
+        PuzzlePoint(639, 379),
+        PuzzlePoint(0, 379),
+    )
+    return PuzzleDetail(
+        box=box,
+        start=PuzzlePoint(10, 20),
+        end=PuzzlePoint(630, 360),
+        path=tuple(PuzzlePoint(index * 10, index * 5) for index in range(count)),
+    )
 
 
 def open_client(transport: FakeTransport, **kwargs: object) -> FusaiClient:
@@ -373,19 +409,19 @@ def test_status_and_ready_are_delivered_to_waiters_and_callbacks() -> None:
     status_payload = struct.pack(
         "<BBhhHB", 1, 1, 123, -45, 3, int(StatusFlags.PI_HEARTBEAT_OK)
     )
-    ready_payload = struct.pack("<BBB", 2, 0, 0x07)
+    ready_payload = struct.pack("<BBB", 2, 1, 0x07)
     transport.feed(encode_frame(Command.READY, ready_payload))
     transport.feed(encode_frame(Command.GIMBAL_STATUS, status_payload))
 
     ready = client.wait_ready(timeout=1.0)
     status = client.wait_status(lambda value: value.pan == 123, timeout=1.0)
-    assert ready.version == (2, 0)
+    assert ready.version == (2, 1)
     assert ready.has_motor_telemetry
     assert status.tilt == -45
     assert status.pi_heartbeat_ok
     assert client.status is status
     assert statuses and statuses[-1].pan == 123
-    assert readies and readies[-1].version == (2, 0)
+    assert readies and readies[-1].version == (2, 1)
     close_client(client)
 
 
@@ -415,11 +451,13 @@ def test_send_custom_message_writes_pi_frame() -> None:
     transport = FakeTransport()
     client = open_client(transport, link=Link.PI)
 
-    client.send_custom_message("hello \u4f60\u597d")
+    client.send_log("hello \u4f60\u597d")
     frames = transport.frames()
     assert len(frames) == 1
     assert frames[0].cmd == Command.CUSTOM_MESSAGE
-    assert frames[0].data == "hello \u4f60\u597d".encode("utf-8")
+    assert frames[0].data == bytes((int(CustomMessageFlag.LOG),)) + "hello \u4f60\u597d".encode(
+        "utf-8"
+    )
     close_client(client)
 
 
@@ -427,11 +465,11 @@ def test_send_custom_message_writes_bt_frame() -> None:
     transport = FakeTransport()
     client = open_client(transport, link=Link.BT)
 
-    client.send_custom_message("from phone")
+    client.send_log("from phone")
     frames = transport.frames()
     assert len(frames) == 1
     assert frames[0].cmd == Command.CUSTOM_MESSAGE
-    assert frames[0].data == b"from phone"
+    assert frames[0].data == bytes((int(CustomMessageFlag.LOG),)) + b"from phone"
     close_client(client)
 
 
@@ -448,9 +486,11 @@ def test_custom_message_is_delivered_to_callback_and_waiter(link: Link) -> None:
     client.open()
     transport.writes.clear()
 
-    transport.feed(make_custom_message("hi"))
+    transport.feed(make_log_message("hi"))
     message = client.wait_custom_message(timeout=1.0)
     assert isinstance(message, CustomMessage)
+    assert message.flag == int(CustomMessageFlag.LOG)
+    assert message.data == b"hi"
     assert message.text == "hi"
     assert client.custom_message is message
 
@@ -466,8 +506,79 @@ def test_custom_message_too_long_is_rejected_before_write() -> None:
     client = open_client(transport, link=Link.PI)
 
     with pytest.raises(ValueError):
-        client.send_custom_message("A" * 64)
+        client.send_log("A" * 241)
     assert transport.frames() == []
+    close_client(client)
+
+
+def test_request_puzzle_detail_writes_bt_frame() -> None:
+    transport = FakeTransport()
+    client = open_client(transport, link=Link.BT)
+
+    client.request_puzzle_detail()
+    frames = transport.frames()
+    assert len(frames) == 1
+    assert frames[0].cmd == Command.CUSTOM_MESSAGE
+    assert frames[0].data == bytes((int(CustomMessageFlag.PUZZLE_DETAIL),))
+    close_client(client)
+
+
+def test_request_puzzle_detail_is_rejected_on_pi_link() -> None:
+    transport = FakeTransport()
+    client = open_client(transport, link=Link.PI)
+
+    with pytest.raises(WrongLinkError):
+        client.request_puzzle_detail()
+    assert transport.frames() == []
+    close_client(client)
+
+
+def test_pi_answers_puzzle_request_from_callback() -> None:
+    transport = FakeTransport()
+    detail = make_puzzle_detail(40)
+    client = open_client(
+        transport,
+        link=Link.PI,
+        on_puzzle_request=lambda: detail,
+    )
+
+    transport.feed(make_puzzle_request())
+
+    deadline = time.monotonic() + 2.0
+    frame = None
+    while time.monotonic() < deadline:
+        frames = transport.frames()
+        if frames:
+            frame = frames[-1]
+            break
+        time.sleep(0.01)
+
+    assert frame is not None
+    assert frame.cmd == Command.CUSTOM_MESSAGE
+    assert frame.data[0] == int(CustomMessageFlag.PUZZLE_DETAIL)
+    assert decode_puzzle_detail(frame.data[1:]) == detail
+    close_client(client)
+
+
+def test_bt_receives_puzzle_detail_response() -> None:
+    transport = FakeTransport()
+    details = []
+    detail = make_puzzle_detail(40)
+    client = open_client(
+        transport,
+        link=Link.BT,
+        on_puzzle_detail=details.append,
+    )
+
+    transport.feed(make_puzzle_response(detail))
+    message = client.wait_puzzle_detail(timeout=1.0)
+    assert message == detail
+    assert client.puzzle_detail is message
+
+    deadline = time.monotonic() + 1.0
+    while not details and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert details and details[-1] is message
     close_client(client)
 
 

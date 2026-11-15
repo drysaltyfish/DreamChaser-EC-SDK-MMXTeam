@@ -1,10 +1,10 @@
 """Frame encoding and the streaming frame decoder.
 
-Wire format (protocol v1.4):
+Wire format (protocol v2.1):
 
     AA 55 | LEN | CMD | DATA(LEN-1) | CRC16 low | CRC16 high | 0D
 
-LEN counts CMD plus DATA, so LEN is 1..64 and DATA is at most 63 bytes.  The
+LEN counts CMD plus DATA, so LEN is 1..242 and DATA is at most 241 bytes.  The
 CRC is CRC-16/MODBUS over LEN, CMD and DATA, transmitted little-endian.  Body
 bytes (LEN through CRC high, but not SOF/EOF) escape 0xAA as AA 00.  A literal
 AA 55 inside a body means a new SOF: the current frame is discarded and

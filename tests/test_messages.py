@@ -7,8 +7,12 @@ from fusai_sdk.constants import (
     AckMotionFlags,
     Command,
     CoordType,
+    CustomMessageFlag,
     MAX_CUSTOM_MESSAGE_LEN,
     Mode,
+    PUZZLE_HEIGHT,
+    PUZZLE_POINTS_MAX,
+    PUZZLE_WIDTH,
     Owner,
     ReadyFlags,
     StatusFlags,
@@ -25,6 +29,8 @@ from fusai_sdk.messages import (
     MotorStatus,
     NackBusy,
     NackSeqLost,
+    PuzzleDetail,
+    PuzzlePoint,
     Ready,
     decode_ack,
     decode_ack_motion,
@@ -35,9 +41,11 @@ from fusai_sdk.messages import (
     decode_motor_status,
     decode_nack_busy,
     decode_nack_seq_lost,
+    decode_puzzle_detail,
     decode_ready,
     encode_custom_message,
     encode_heartbeat,
+    encode_puzzle_detail,
     encode_set_delta,
     encode_set_mode,
     encode_set_target,
@@ -88,32 +96,86 @@ def test_heartbeat_is_empty() -> None:
 
 
 def test_custom_message_round_trip() -> None:
-    payload = encode_custom_message("hello \u4f60\u597d")
-    assert payload == "hello \u4f60\u597d".encode("utf-8")
+    payload = encode_custom_message(CustomMessageFlag.LOG, "hello \u4f60\u597d")
+    assert payload == bytes((int(CustomMessageFlag.LOG),)) + "hello \u4f60\u597d".encode("utf-8")
 
     message = decode_custom_message(payload)
-    assert message == CustomMessage(data=payload)
+    assert message == CustomMessage(
+        flag=int(CustomMessageFlag.LOG),
+        data="hello \u4f60\u597d".encode("utf-8"),
+    )
     assert message.text == "hello \u4f60\u597d"
     assert str(message) == "hello \u4f60\u597d"
 
 
 def test_custom_message_limits_and_types() -> None:
-    assert encode_custom_message("") == b""
+    assert encode_custom_message(CustomMessageFlag.LOG, "") == b"\x01"
     maximum = "A" * MAX_CUSTOM_MESSAGE_LEN
-    assert len(encode_custom_message(maximum)) == MAX_CUSTOM_MESSAGE_LEN
+    payload = encode_custom_message(CustomMessageFlag.LOG, maximum)
+    assert len(payload) == MAX_CUSTOM_MESSAGE_LEN + 1
 
     with pytest.raises(ValueError):
-        encode_custom_message("A" * (MAX_CUSTOM_MESSAGE_LEN + 1))
+        encode_custom_message(CustomMessageFlag.LOG, "A" * (MAX_CUSTOM_MESSAGE_LEN + 1))
+    with pytest.raises(ValueError):
+        encode_custom_message(256, b"")
     with pytest.raises(TypeError):
-        encode_custom_message(123)  # type: ignore[arg-type]
+        encode_custom_message(CustomMessageFlag.LOG, 123)  # type: ignore[arg-type]
     with pytest.raises(ProtocolError):
-        decode_custom_message(b"A" * (MAX_CUSTOM_MESSAGE_LEN + 1))
+        decode_custom_message(b"")
+    with pytest.raises(ProtocolError):
+        decode_custom_message(b"\x01" + b"A" * (MAX_CUSTOM_MESSAGE_LEN + 1))
 
 
 def test_custom_message_invalid_utf8_is_replaced() -> None:
-    message = decode_custom_message(b"\xffhello")
+    message = decode_custom_message(b"\x01\xffhello")
+    assert message.flag == int(CustomMessageFlag.LOG)
     assert message.data == b"\xffhello"
     assert message.text == "\ufffdhello"
+
+
+def _sample_puzzle(count: int) -> PuzzleDetail:
+    box = (
+        PuzzlePoint(0, 0),
+        PuzzlePoint(PUZZLE_WIDTH - 1, 0),
+        PuzzlePoint(PUZZLE_WIDTH - 1, PUZZLE_HEIGHT - 1),
+        PuzzlePoint(0, PUZZLE_HEIGHT - 1),
+    )
+    start = PuzzlePoint(10, 20)
+    end = PuzzlePoint(PUZZLE_WIDTH - 10, PUZZLE_HEIGHT - 10)
+    path = tuple(PuzzlePoint(index * 10, index * 5) for index in range(count))
+    return PuzzleDetail(box=box, start=start, end=end, path=path)
+
+
+def test_puzzle_detail_round_trip_at_maximum() -> None:
+    detail = _sample_puzzle(PUZZLE_POINTS_MAX)
+    body = encode_puzzle_detail(detail)
+    assert len(body) == 20 + 3 * PUZZLE_POINTS_MAX
+    assert decode_puzzle_detail(body) == detail
+
+
+def test_puzzle_detail_validation_and_bad_payloads() -> None:
+    with pytest.raises(ValueError):
+        PuzzlePoint(PUZZLE_WIDTH, 0)
+    with pytest.raises(ValueError):
+        PuzzlePoint(0, PUZZLE_HEIGHT)
+    with pytest.raises(ValueError):
+        PuzzleDetail(
+            box=(PuzzlePoint(0, 0),) * 3,
+            start=PuzzlePoint(1, 1),
+            end=PuzzlePoint(2, 2),
+        )
+    with pytest.raises(ValueError):
+        _sample_puzzle(PUZZLE_POINTS_MAX + 1)
+    with pytest.raises(ProtocolError):
+        decode_puzzle_detail(b"")
+
+    body = bytearray(encode_puzzle_detail(_sample_puzzle(1)))
+    body[0] = 2
+    with pytest.raises(ProtocolError):
+        decode_puzzle_detail(bytes(body))
+
+    with pytest.raises(ProtocolError):
+        decode_puzzle_detail(encode_puzzle_detail(_sample_puzzle(2))[:-1])
 
 
 def test_decode_ack_and_flags() -> None:
@@ -214,15 +276,15 @@ def test_status_enum_labels_and_unknown_values() -> None:
 
 
 def test_ready_and_flags() -> None:
-    ready = decode_ready(bytes.fromhex("02 00 07"))
+    ready = decode_ready(bytes.fromhex("02 01 07"))
     assert ready == Ready(
         2,
-        0,
+        1,
         ReadyFlags.HAS_GIMBAL
         | ReadyFlags.HAS_CHASSIS
         | ReadyFlags.HAS_MOTOR_TELEMETRY,
     )
-    assert ready.version == (2, 0)
+    assert ready.version == (2, 1)
     assert ready.has_gimbal
     assert ready.has_chassis
     assert ready.has_motor_telemetry
@@ -249,6 +311,8 @@ def test_bad_lengths_raise_protocol_error() -> None:
         decode_chassis_status,
         decode_ready,
         decode_motor_status,
+        decode_custom_message,
+        decode_puzzle_detail,
     ]
     for decoder in decoders:
         with pytest.raises(ProtocolError):
@@ -263,10 +327,11 @@ def test_parse_inbound_known_and_unknown() -> None:
     assert isinstance(parse_inbound(Frame(Command.ERROR, bytes.fromhex("04 00"))), ErrorEvent)
     assert isinstance(parse_inbound(Frame(Command.GIMBAL_STATUS, b"\x00" * 9)), GimbalStatus)
     assert isinstance(parse_inbound(Frame(Command.CHASSIS_STATUS, b"\x00" * 11)), ChassisStatus)
-    assert isinstance(parse_inbound(Frame(Command.READY, bytes.fromhex("02 00 05"))), Ready)
+    assert isinstance(parse_inbound(Frame(Command.READY, bytes.fromhex("02 01 05"))), Ready)
     assert isinstance(parse_inbound(Frame(Command.MOTOR_STATUS, b"\x01" + b"\x00" * 8)), MotorStatus)
-    custom = parse_inbound(Frame(Command.CUSTOM_MESSAGE, b"hi"))
+    custom = parse_inbound(Frame(Command.CUSTOM_MESSAGE, b"\x01hi"))
     assert isinstance(custom, CustomMessage)
+    assert custom.flag == int(CustomMessageFlag.LOG)
     assert custom.text == "hi"
     frame = Frame(0x11, b"")
     assert parse_inbound(frame) is frame

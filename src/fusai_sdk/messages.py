@@ -4,7 +4,7 @@ The frame layer is in fusai_sdk.framing; this module owns the bytes inside a
 frame.  All multi-byte integers are little-endian, matching the STM32
 implementation.
 
-Protocol 2.0 has two status frames: GIMBAL_STATUS is sent on the Raspberry Pi
+Protocol 2.1 has two status frames: GIMBAL_STATUS is sent on the Raspberry Pi
 link and CHASSIS_STATUS on the Bluetooth link.  Both carry the health flags of
 both links, so either client can observe the other endpoint.
 """
@@ -20,6 +20,7 @@ from .constants import (
     AckMotionFlags,
     Command,
     CoordType,
+    CustomMessageFlag,
     GimbalState,
     MAX_CUSTOM_MESSAGE_LEN,
     MAX_DATA_LEN,
@@ -28,6 +29,10 @@ from .constants import (
     Mode,
     MotionState,
     Owner,
+    PUZZLE_FORMAT_VERSION,
+    PUZZLE_HEIGHT,
+    PUZZLE_POINTS_MAX,
+    PUZZLE_WIDTH,
     ReadyFlags,
     StatusFlags,
 )
@@ -221,13 +226,13 @@ class Ready:
 
 @dataclass(frozen=True)
 class CustomMessage:
-    """CUSTOM_MESSAGE (0x06), relayed from the PI link to the BT link.
+    """CUSTOM_MESSAGE (0x06): one flag byte plus an opaque body.
 
-    ``data`` keeps the exact bytes on the wire. ``text`` decodes them as UTF-8
-    for display; invalid sequences become U+FFFD instead of raising, because
-    the firmware forwards opaque bytes without validating them.
+    ``flag`` is an application value (see CustomMessageFlag). ``text`` decodes
+    the body as UTF-8 for LOG display; invalid sequences become U+FFFD.
     """
 
+    flag: int
     data: bytes
 
     @property
@@ -236,6 +241,38 @@ class CustomMessage:
 
     def __str__(self) -> str:
         return self.text
+
+
+@dataclass(frozen=True)
+class PuzzlePoint:
+    """Pixel coordinate in the 640x380 maze image."""
+
+    x: int
+    y: int
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.x < PUZZLE_WIDTH:
+            raise ValueError("x must be in 0..%d" % (PUZZLE_WIDTH - 1))
+        if not 0 <= self.y < PUZZLE_HEIGHT:
+            raise ValueError("y must be in 0..%d" % (PUZZLE_HEIGHT - 1))
+
+
+@dataclass(frozen=True)
+class PuzzleDetail:
+    """Maze outline, start/end and ordered path points."""
+
+    box: Tuple[PuzzlePoint, ...]
+    start: PuzzlePoint
+    end: PuzzlePoint
+    path: Tuple[PuzzlePoint, ...] = ()
+
+    def __post_init__(self) -> None:
+        if len(self.box) != 4:
+            raise ValueError("box must contain exactly 4 points")
+        if len(self.path) > PUZZLE_POINTS_MAX:
+            raise ValueError(
+                "path must contain at most %d points" % PUZZLE_POINTS_MAX
+            )
 
 
 @dataclass(frozen=True)
@@ -323,7 +360,7 @@ def encode_set_velocity(seq: int, vx: int, vy: int, omega: int) -> bytes:
 def encode_set_mode(mode: int) -> bytes:
     value = int(mode)
     if value not in (int(Mode.RELEASE), int(Mode.TRACK_GIMBAL), int(Mode.EMERGENCY_STOP)):
-        raise ValueError("mode must be 0, 1, or 3 in protocol v2.0")
+        raise ValueError("mode must be 0, 1, or 3 in protocol v2.1")
     return struct.pack("<B", value)
 
 
@@ -353,21 +390,59 @@ def encode_heartbeat() -> bytes:
     return b""
 
 
-def encode_custom_message(text: Union[str, bytes]) -> bytes:
-    """Encode CUSTOM_MESSAGE text as UTF-8, at most 63 bytes."""
+def encode_custom_message(
+    flag: Union[int, CustomMessageFlag], body: Union[str, bytes]
+) -> bytes:
+    """Encode CUSTOM_MESSAGE DATA ([flag][body]); body is at most 240 bytes."""
 
-    if isinstance(text, str):
-        payload = text.encode("utf-8")
-    elif isinstance(text, (bytes, bytearray, memoryview)):
-        payload = bytes(text)
+    try:
+        flag_value = int(flag)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("flag must be an 8-bit integer") from exc
+    if not 0 <= flag_value <= 0xFF:
+        raise ValueError("flag must be an 8-bit integer")
+
+    if isinstance(body, str):
+        payload = body.encode("utf-8")
+    elif isinstance(body, (bytes, bytearray, memoryview)):
+        payload = bytes(body)
     else:
-        raise TypeError("text must be str or bytes")
+        raise TypeError("body must be str or bytes")
+
     if len(payload) > MAX_CUSTOM_MESSAGE_LEN:
         raise ValueError(
-            "custom message is %d bytes; maximum is %d"
+            "custom message body is %d bytes; maximum is %d"
             % (len(payload), MAX_CUSTOM_MESSAGE_LEN)
         )
-    return payload
+    return bytes((flag_value,)) + payload
+
+
+def _pack_point(point: PuzzlePoint) -> bytes:
+    value = point.x | (point.y << 10)
+    return value.to_bytes(3, "little")
+
+
+def _unpack_point(data: bytes, offset: int) -> PuzzlePoint:
+    value = data[offset] | (data[offset + 1] << 8) | (data[offset + 2] << 16)
+    try:
+        return PuzzlePoint(x=value & 0x3FF, y=(value >> 10) & 0x1FF)
+    except ValueError as exc:
+        raise ProtocolError("invalid puzzle point") from exc
+
+
+def encode_puzzle_detail(detail: PuzzleDetail) -> bytes:
+    """Encode the PUZZLE_DETAIL body: version, count, box, start, end, path."""
+
+    body = bytearray((PUZZLE_FORMAT_VERSION, len(detail.path)))
+    for point in detail.box:
+        body.extend(_pack_point(point))
+    body.extend(_pack_point(detail.start))
+    body.extend(_pack_point(detail.end))
+    for point in detail.path:
+        body.extend(_pack_point(point))
+    if len(body) > MAX_CUSTOM_MESSAGE_LEN:
+        raise ValueError("puzzle detail is too long")
+    return bytes(body)
 
 
 def decode_ack(data: bytes) -> Ack:
@@ -447,15 +522,58 @@ def decode_motor_status(data: bytes) -> MotorStatus:
 
 
 def decode_custom_message(data: bytes) -> CustomMessage:
-    """Decode a CUSTOM_MESSAGE payload (0..63 opaque UTF-8 bytes)."""
+    """Decode CUSTOM_MESSAGE DATA ([flag][body])."""
 
     payload = bytes(data)
-    if len(payload) > MAX_CUSTOM_MESSAGE_LEN:
+    if not payload:
+        raise ProtocolError("CUSTOM_MESSAGE payload is empty")
+    if len(payload) > MAX_DATA_LEN:
         raise ProtocolError(
             "CUSTOM_MESSAGE payload must be at most %d bytes, got %d"
-            % (MAX_CUSTOM_MESSAGE_LEN, len(payload))
+            % (MAX_DATA_LEN, len(payload))
         )
-    return CustomMessage(data=payload)
+    body = payload[1:]
+    if len(body) > MAX_CUSTOM_MESSAGE_LEN:
+        raise ProtocolError(
+            "CUSTOM_MESSAGE body must be at most %d bytes, got %d"
+            % (MAX_CUSTOM_MESSAGE_LEN, len(body))
+        )
+    return CustomMessage(flag=payload[0], data=body)
+
+
+def decode_puzzle_detail(data: bytes) -> PuzzleDetail:
+    """Decode a PUZZLE_DETAIL body into its points."""
+
+    payload = bytes(data)
+    if len(payload) < 20:
+        raise ProtocolError("PUZZLE_DETAIL payload is too short")
+    version = payload[0]
+    count = payload[1]
+    if version != PUZZLE_FORMAT_VERSION:
+        raise ProtocolError("unsupported PUZZLE_DETAIL version %d" % version)
+    if count > PUZZLE_POINTS_MAX:
+        raise ProtocolError("PUZZLE_DETAIL path is too long")
+    expected = 20 + 3 * count
+    if len(payload) != expected:
+        raise ProtocolError(
+            "PUZZLE_DETAIL payload must be %d bytes, got %d"
+            % (expected, len(payload))
+        )
+
+    offset = 2
+    box = []
+    for _ in range(4):
+        box.append(_unpack_point(payload, offset))
+        offset += 3
+    start = _unpack_point(payload, offset)
+    offset += 3
+    end = _unpack_point(payload, offset)
+    offset += 3
+    path = []
+    for _ in range(count):
+        path.append(_unpack_point(payload, offset))
+        offset += 3
+    return PuzzleDetail(box=tuple(box), start=start, end=end, path=tuple(path))
 
 
 def parse_inbound(frame: Frame) -> Inbound:

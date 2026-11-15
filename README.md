@@ -1,6 +1,6 @@
 # Fusai Python SDK
 
-Fusai STM32 运动协议的宿主侧 Python 客户端，对应协议 v2.0（含可选的 CUSTOM_MESSAGE 扩展）。协议 2.0 把控制拆成两条物理
+Fusai STM32 运动协议的宿主侧 Python 客户端，对应协议 v2.1。协议 2.0 把控制拆成两条物理
 串口链路：树莓派链路（Link.PI）只控制云台，蓝牙链路（Link.BT）只控制底盘。每条链路使用
 一个独立的 `FusaiClient` 实例。SDK 面向树莓派、Windows 或任何带串口的主机，不依赖 STM32
 构建，也不会烧录固件。
@@ -82,11 +82,14 @@ HEARTBEAT 会让固件补发一次 READY。若仍然超时，协议本身没有�
 
 ## 自定义消息（PI ↔ 蓝牙）
 
-`CUSTOM_MESSAGE(0x06)` 是双向透传：任一条链路发送的 UTF-8 字符串由固件原样转发到
-另一条链路，PI 与手机都能收。上限 63 字节；没有序号、ACK 和重传，目标链路发送队列
-满时固件会丢弃。
+`CUSTOM_MESSAGE(0x06)` 的 DATA 是 `[flag][body]`，body 最多 240 字节；固件把整帧
+原样转发到另一条链路。flag 定义在 `CustomMessageFlag`：
 
-先连接接收端再发送（固件不缓存消息，接收端不在线时消息会丢失）：
+- `LOG`（0x01）：UTF-8 文本，两个方向都允许；
+- `PUZZLE_DETAIL`（0x02）：BT 发空 body 作为请求，PI 发迷宫 body 作为响应。
+
+LOG 用 `send_log(text)` 发送，接收端用 `on_custom_message` 或
+`wait_custom_message()`：
 
 ~~~python
 from fusai_sdk import BleTransport, FusaiClient, Link
@@ -97,15 +100,51 @@ with FusaiClient(
     on_custom_message=lambda message: print("phone RX:", message.text),
 ) as phone:
     with FusaiClient("/dev/ttyAMA0", link=Link.PI) as pi:
-        pi.send_custom_message("hello from Pi")
+        pi.send_log("hello from Pi")
         print("phone got:", phone.wait_custom_message(timeout=5.0).text)
 
-        phone.send_custom_message("hello from phone")
+        phone.send_log("hello from phone")
         print("pi got:", pi.wait_custom_message(timeout=5.0).text)
 ~~~
 
-`CustomMessage.data` 是线上原始字节；`.text` 按 UTF-8 解码，非法字节显示为 U+FFFD，
-不会让读线程抛异常。`send_custom_message()` 也接受 `bytes`（原样发送）。
+PUZZLE_DETAIL 是请求/响应；下面两段分别跑在树莓派和手机上，需要同时保持打开：
+
+~~~python
+from fusai_sdk import PuzzleDetail, PuzzlePoint
+
+maze = PuzzleDetail(
+    box=(
+        PuzzlePoint(0, 0),
+        PuzzlePoint(639, 0),
+        PuzzlePoint(639, 379),
+        PuzzlePoint(0, 379),
+    ),
+    start=PuzzlePoint(20, 200),
+    end=PuzzlePoint(600, 200),
+    path=(PuzzlePoint(100, 200), PuzzlePoint(200, 100)),
+)
+
+# 树莓派：收到请求时返回迷宫详情（返回 None 表示不应答）
+pi = FusaiClient("/dev/ttyAMA0", link=Link.PI, on_puzzle_request=lambda: maze)
+pi.open()
+print("ready:", pi.wait_ready(timeout=5.0).version)
+# 应用主循环保持 pi 打开；退出时 pi.close()
+~~~
+
+~~~python
+# 手机/蓝牙：请求并等待一帧响应
+with FusaiClient(
+    transport=BleTransport("F0:72:D1:80:FB:EB"),
+    link=Link.BT,
+) as phone:
+    phone.request_puzzle_detail()
+    detail = phone.wait_puzzle_detail(timeout=1.0)
+    print(detail.start, detail.end, len(detail.path))
+~~~
+
+坐标范围 x=0..639、y=0..379，路径最多 40 个点；每个点 3 字节打包。
+`CustomMessage.data` 是 body 原始字节；`.text` 按 UTF-8 解码，非法字节显示为
+U+FFFD，不会让读线程抛异常。消息没有序号、ACK 和重传，目标链路发送队列满时丢弃。
 
 ## 示例
 
@@ -136,6 +175,8 @@ FusaiClient(
     on_chassis_status=None,
     on_motor_status=None,
     on_custom_message=None,
+    on_puzzle_detail=None,
+    on_puzzle_request=None,
     on_ready=None,
     on_error=None,
 )
@@ -162,7 +203,9 @@ FusaiClient(
 | track_gimbal() | SET_MODE(1) | PI | Ack |
 | emergency_stop() | SET_MODE(3) | PI 或 BT | None，无 ACK |
 | heartbeat() | HEARTBEAT | PI 或 BT | None |
-| send_custom_message(text) | CUSTOM_MESSAGE | PI 或 BT | None，无 ACK |
+| send_log(text) | CUSTOM_MESSAGE(LOG) | PI 或 BT | None，无 ACK |
+| send_custom_message(flag, body) | CUSTOM_MESSAGE | PI 或 BT | None，无 ACK |
+| request_puzzle_detail() | CUSTOM_MESSAGE(PUZZLE_DETAIL) | BT | None，无 ACK |
 
 `emergency_stop()` 绕过命令锁，因此不会排在正在等待回复的命令后面。它会让挂起命令抛出
 `EmergencyStop`，并把本客户端记录的两个序号基线都标记为未知；在之后调用 `release()`
@@ -180,7 +223,8 @@ pan/tilt 是有符号 int16，单位 0.01 度。底盘速度分量是 int16，�
 - `status`：本链路最新状态帧，即 `GimbalStatus` 或 `ChassisStatus`，没有则为 None
 - `gimbal_status` / `chassis_status`：分别取两种状态帧，没有则为 None
 - `motor_status`：最新的 MotorStatus 或 None（只有 BT 链路会收到）
-- `custom_message`：最新的 CustomMessage 或 None
+- `custom_message`：最新的非 PUZZLE_DETAIL 消息或 None
+- `puzzle_detail`：最新的 PUZZLE_DETAIL 响应或 None（只有 BT 链路会收到）
 - `ready`：最新的 Ready 或 None
 - `link_error`：传输错误（如果有）
 - `is_link_alive`：最近 2 秒内收到过帧时为真（GIMBAL_STATUS 最慢 1 Hz）
@@ -189,10 +233,12 @@ pan/tilt 是有符号 int16，单位 0.01 度。底盘速度分量是 int16，�
 - `wait_gimbal_status(predicate=None, timeout)`
 - `wait_chassis_status(predicate=None, timeout)`
 - `wait_motor_status(timeout=5.0)`
-- `wait_custom_message(timeout=5.0)`：等待调用之后收到的下一条 CUSTOM_MESSAGE
+- `wait_custom_message(timeout=5.0)`：等待调用之后收到的下一条非 PUZZLE 消息
+- `wait_puzzle_detail(timeout=1.0)`：等待调用之后收到的下一条 PUZZLE_DETAIL 响应
 
-回调在读取线程上执行。回调应保持简短，或把工作交给应用队列。回调抛出的异常会被记录，
-不会向上传播。
+LOG 回调和 `on_puzzle_detail` 在读取线程上执行；`on_puzzle_request` 在独立 worker
+线程上执行，因此可以花时间生成迷宫，不会阻塞状态帧和命令处理。回调抛出的异常会被
+记录，不会向上传播。
 
 ## 序号规则与失败处理
 
@@ -235,7 +281,7 @@ SDK 采用固件期望的序号并有限重试（2 次）。如果应用想自�
 
 ## 标定与估计
 
-协议 2.0 没有标定命令，也没有 STM32 Flash 持久化。Pi 负责观测、估计、验证和持久化；
+协议 2.1 没有标定命令，也没有 STM32 Flash 持久化。Pi 负责观测、估计、验证和持久化；
 STM32 负责实时执行器环路、限位和安全。
 
 SDK 只提供可复用的宿主侧组件：
@@ -264,38 +310,19 @@ if result.residual_rms < 0.5 and result.condition_number < 1e6:
 回滚到 last-known-good 雅可比仍属于应用职责。没有编码器的云台，actual 位置是固件模型值；
 有意义的估计应使用外部视觉或其他独立传感器。
 
-## 图形测试台
-
-`sdk/tests/gui.py` 是 Windows 下使用的 Tkinter 台架工具。它复用本 SDK，不需要单独的
-虚拟环境：
-
-~~~bash
-cd sdk
-uv run python tests/gui.py --port F0:72:D1:80:FB:EB
-~~~
-
-固定按蓝牙底盘链路（`Link.BT`）打开，只含底盘控件。启动后“BLE 设备”下拉框显示
-附近及 Windows 已记录的 BLE 设备，名称后标注“已连接 / 串口”（例如
-`原神？启动！（已连接 / 串口） [F0:72:D1:80:FB:EB]`）。点“扫描”会搜索约 10 秒；
-已连接且带 FFE0/Nordic 串口服务的设备会排在最前并自动选中，鼠标/耳机等不会抢占默认项。
-选中后直接点“连接”，不需要 Windows 配对，也不需要波特率。固件使用的
-`hc05V2.3_le` 是 BLE 4.0 GATT 透传模块（FFE0/FFE1），没有经典 SPP。目标未广播时
-（例如仍被手机占用或处于 AT 模式）也可以从 PnP 已知设备中选择，或直接输入地址。
-云台联调用
-`examples/basic_gimbal.py`。安全说明和界面细节见 [tests/README.md](tests/README.md)。
-
 ## 协议备注
 
 - SOF 是 AA 55；EOF 是 0D；帧体中的 0xAA 转义为 AA 00。
 - CRC 是 CRC-16/MODBUS，覆盖 LEN、CMD、DATA，低字节先发。
-- LEN 计入 CMD 和 DATA，范围 1..64。
+- LEN 计入 CMD 和 DATA，范围 1..242。
 - SET_MODE(2) 和命令 0x11 保留，固件会拒绝。
 - GIMBAL_STATUS（0x81）以 1 Hz 和状态变化时发往 PI；CHASSIS_STATUS（0x88）以 10 Hz 和
   状态变化时发往 BT；MOTOR_STATUS（0x87）以 10 Hz 只发往 BT。
 - 两个状态帧都带两条链路的心跳位：PI_HEARTBEAT_OK / BT_HEARTBEAT_OK，
   以及 PI_LINK_LOST / BT_LINK_LOST。
 - CUSTOM_MESSAGE（0x06）任一条链路发送，固件原样转发到另一条链路；DATA 为
-  0..63 字节 UTF-8，没有 ACK。
+  [flag][body]，body 最多 240 字节，没有 ACK。LOG 是 UTF-8 文本，PUZZLE_DETAIL
+  是 BT→PI 请求 + PI→BT 迷宫响应（见 §4.9.2）。
 - MOTOR_STATUS 的 `present_mask` 只有对应电机存在时才置位；当前固件为 0x0F，
   四轮都有编码器反馈。
 - 云台限位在 STM32 的 app_config.h 中，不在本 SDK 里。不要在宿主代码里硬编码另一份
@@ -309,4 +336,5 @@ uv run python -m compileall -q src tests
 ~~~
 
 测试覆盖公开参考帧、转义与重同步、CRC 报警行为、消息布局、双链路命令隔离、序号恢复、
-类型化 NACK 处理、fire-and-forget 急停、状态/电机遥测回调以及最小二乘辅助函数。
+类型化 NACK 处理、fire-and-forget 急停、状态/电机遥测回调、LOG/PUZZLE_DETAIL 编解码、
+40 点迷宫往返以及最小二乘辅助函数。

@@ -1,14 +1,17 @@
 """Synchronous Fusai protocol client.
 
-The client owns two background threads:
+The client owns a reader thread, an optional heartbeat thread and, for a PI
+client with an on_puzzle_request callback, one puzzle worker thread:
 
-* a reader thread that decodes incoming frames and completes pending commands;
-* an optional heartbeat thread that sends HEARTBEAT every 100 ms.
+* the reader decodes incoming frames and completes pending commands;
+* the heartbeat thread sends HEARTBEAT every 100 ms when enabled;
+* the puzzle worker turns PUZZLE_DETAIL requests into responses without
+  blocking the reader.
 
-One client instance drives one physical link.  Protocol 2.0 splits the command
-set: the Raspberry Pi link (Link.PI) controls the gimbal, and the Bluetooth
-link (Link.BT) controls the chassis.  A client refuses commands that belong to
-the other link with WrongLinkError before anything is written to the wire.
+One client instance drives one physical link.  Protocol 2.1 keeps the 2.0
+two-link split: the Raspberry Pi link (Link.PI) controls the gimbal, and the
+Bluetooth link (Link.BT) controls the chassis.  A client refuses commands that
+belong to the other link with WrongLinkError before anything is written.
 
 Commands are serialized by one lock, so the SDK never has two command
 transactions in flight.  Sequence numbers mirror the firmware's rules and are
@@ -21,11 +24,12 @@ track_gimbal(), or stop_chassis().
 from __future__ import annotations
 
 import logging
+import queue
 import threading
 import time
 from typing import Any, Callable, Optional, Sequence, Tuple, Union
 
-from .constants import Command, DEFAULT_BAUDRATE, Link, Mode
+from .constants import Command, CustomMessageFlag, DEFAULT_BAUDRATE, Link, Mode
 from .exceptions import (
     BusyError,
     CommandTimeout,
@@ -50,6 +54,7 @@ from .messages import (
     GimbalStatus,
     LinkStatus,
     MotorStatus,
+    PuzzleDetail,
     Ready,
     decode_ack,
     decode_ack_motion,
@@ -60,9 +65,11 @@ from .messages import (
     decode_nack_busy,
     decode_motor_status,
     decode_nack_seq_lost,
+    decode_puzzle_detail,
     decode_ready,
     encode_custom_message,
     encode_heartbeat,
+    encode_puzzle_detail,
     encode_set_delta,
     encode_set_mode,
     encode_set_target,
@@ -80,6 +87,8 @@ ReadyCallback = Callable[[Ready], None]
 ErrorCallback = Callable[[ErrorEvent], None]
 MotorStatusCallback = Callable[[MotorStatus], None]
 CustomMessageCallback = Callable[[CustomMessage], None]
+PuzzleDetailCallback = Callable[[PuzzleDetail], None]
+PuzzleRequestCallback = Callable[[], Optional[PuzzleDetail]]
 
 
 class _Pending:
@@ -94,7 +103,7 @@ class _Pending:
 
 
 class FusaiClient:
-    """Thread-safe, synchronous host-side client for protocol v2.0.
+    """Thread-safe, synchronous host-side client for protocol v2.1.
 
     Provide either port (a pyserial port name such as /dev/ttyAMA0 or COM5) or
     transport (a custom Transport, useful for tests).  The constructor does not
@@ -103,6 +112,10 @@ class FusaiClient:
     link selects the physical endpoint: Link.PI (Raspberry Pi, gimbal) or
     Link.BT (Bluetooth, chassis).  Each endpoint gets its own client and its
     own serial port.
+
+    CUSTOM_MESSAGE is relayed to the other link by the firmware.  A PI client
+    answers PUZZLE_DETAIL requests; a BT client sends them and receives the
+    response through on_puzzle_detail or wait_puzzle_detail().
     """
 
     def __init__(
@@ -123,6 +136,8 @@ class FusaiClient:
         on_chassis_status: Optional[ChassisStatusCallback] = None,
         on_motor_status: Optional[MotorStatusCallback] = None,
         on_custom_message: Optional[CustomMessageCallback] = None,
+        on_puzzle_detail: Optional[PuzzleDetailCallback] = None,
+        on_puzzle_request: Optional[PuzzleRequestCallback] = None,
         on_ready: Optional[ReadyCallback] = None,
         on_error: Optional[ErrorCallback] = None,
     ) -> None:
@@ -157,6 +172,8 @@ class FusaiClient:
         self._on_chassis_status = on_chassis_status
         self._on_motor_status = on_motor_status
         self._on_custom_message = on_custom_message
+        self._on_puzzle_detail = on_puzzle_detail
+        self._on_puzzle_request = on_puzzle_request
         self._on_ready = on_ready
         self._on_error = on_error
 
@@ -178,6 +195,10 @@ class FusaiClient:
         self._motor_status: Optional[MotorStatus] = None
         self._custom_message: Optional[CustomMessage] = None
         self._custom_message_seq = 0
+        self._puzzle_detail: Optional[PuzzleDetail] = None
+        self._puzzle_seq = 0
+        self._puzzle_requests: Optional[queue.Queue] = None
+        self._puzzle_worker: Optional[threading.Thread] = None
         self._pending: Optional[_Pending] = None
 
         self._gimbal_next_seq = 0
@@ -204,6 +225,8 @@ class FusaiClient:
                 self._motor_status = None
                 self._custom_message = None
                 self._custom_message_seq = 0
+                self._puzzle_detail = None
+                self._puzzle_seq = 0
                 self._pending = None
                 self._gimbal_next_seq = 0
                 self._chassis_next_seq = 0
@@ -212,6 +235,11 @@ class FusaiClient:
             self._stop.clear()
             self._transport.open()
             self._opened = True
+
+            self._puzzle_requests = None
+            self._puzzle_worker = None
+            if self._on_puzzle_request is not None and self._link == Link.PI:
+                self._puzzle_requests = queue.Queue(maxsize=4)
 
             reader = threading.Thread(
                 target=self._reader_loop,
@@ -232,6 +260,15 @@ class FusaiClient:
                     pass
                 raise
 
+            if self._puzzle_requests is not None:
+                worker = threading.Thread(
+                    target=self._puzzle_loop,
+                    name="fusai-puzzle",
+                    daemon=True,
+                )
+                self._puzzle_worker = worker
+                worker.start()
+
             if self._auto_heartbeat:
                 heartbeat = threading.Thread(
                     target=self._heartbeat_loop,
@@ -248,10 +285,20 @@ class FusaiClient:
         with self._lifecycle_lock:
             reader = self._reader_thread
             heartbeat = self._heartbeat_thread
+            puzzle_worker = self._puzzle_worker
+            puzzle_requests = self._puzzle_requests
             self._reader_thread = None
             self._heartbeat_thread = None
+            self._puzzle_worker = None
+            self._puzzle_requests = None
             self._stop.set()
             self._opened = False
+
+            if puzzle_requests is not None:
+                try:
+                    puzzle_requests.put_nowait(None)
+                except queue.Full:
+                    pass
 
             try:
                 self._transport.close()
@@ -266,7 +313,7 @@ class FusaiClient:
                     pending.event.set()
                 self._condition.notify_all()
 
-        for thread in (reader, heartbeat):
+        for thread in (reader, heartbeat, puzzle_worker):
             if thread is not None and thread.is_alive():
                 thread.join(timeout=2.0)
 
@@ -342,6 +389,82 @@ class FusaiClient:
                 pending.event.set()
             self._condition.notify_all()
 
+    def _puzzle_loop(self) -> None:
+        requests = self._puzzle_requests
+        if requests is None:
+            return
+        while not self._stop.is_set():
+            try:
+                item = requests.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if item is None:
+                return
+            callback = self._on_puzzle_request
+            if callback is None:
+                continue
+            try:
+                detail = callback()
+            except Exception:
+                _LOG.exception("puzzle request callback failed")
+                continue
+            if detail is None:
+                continue
+            try:
+                self._send_puzzle_detail(detail)
+            except Exception:
+                _LOG.exception("failed to send puzzle detail")
+
+    def _send_puzzle_detail(self, detail: PuzzleDetail) -> None:
+        self.send_custom_message(
+            CustomMessageFlag.PUZZLE_DETAIL, encode_puzzle_detail(detail)
+        )
+
+    def _dispatch_custom_message(self, data: bytes) -> None:
+        try:
+            message = decode_custom_message(data)
+        except ProtocolError as exc:
+            _LOG.warning("invalid CUSTOM_MESSAGE: %s", exc)
+            return
+        if message.flag == int(CustomMessageFlag.PUZZLE_DETAIL):
+            self._handle_puzzle_message(message.data)
+            return
+
+        with self._condition:
+            self._custom_message = message
+            self._custom_message_seq += 1
+            self._condition.notify_all()
+        self._safe_callback(self._on_custom_message, message)
+
+    def _handle_puzzle_message(self, body: bytes) -> None:
+        if self._link == Link.PI:
+            if body:
+                _LOG.debug("ignoring PUZZLE_DETAIL response on the PI link")
+                return
+            requests = self._puzzle_requests
+            if requests is None:
+                return
+            try:
+                requests.put_nowait(True)
+            except queue.Full:
+                _LOG.warning("puzzle request queue is full; dropping request")
+            return
+
+        if self._link == Link.BT:
+            if not body:
+                _LOG.debug("ignoring PUZZLE_DETAIL request on the BT link")
+                return
+            try:
+                detail = decode_puzzle_detail(body)
+            except (ProtocolError, ValueError) as exc:
+                _LOG.warning("invalid PUZZLE_DETAIL: %s", exc)
+                return
+            with self._condition:
+                self._puzzle_detail = detail
+                self._puzzle_seq += 1
+                self._condition.notify_all()
+            self._safe_callback(self._on_puzzle_detail, detail)
+
     def _dispatch(self, frame: Frame) -> None:
         command = frame.cmd
 
@@ -380,12 +503,7 @@ class FusaiClient:
             return
 
         if command == int(Command.CUSTOM_MESSAGE):
-            message = decode_custom_message(frame.data)
-            with self._condition:
-                self._custom_message = message
-                self._custom_message_seq += 1
-                self._condition.notify_all()
-            self._safe_callback(self._on_custom_message, message)
+            self._dispatch_custom_message(frame.data)
             return
 
         if command == int(Command.ACK):
@@ -662,7 +780,7 @@ class FusaiClient:
             int(Mode.TRACK_GIMBAL),
             int(Mode.EMERGENCY_STOP),
         ):
-            raise ValueError("mode must be 0, 1, or 3 in protocol v2.0")
+            raise ValueError("mode must be 0, 1, or 3 in protocol v2.1")
         if value == int(Mode.TRACK_GIMBAL) and self._link != Link.PI:
             raise WrongLinkError(int(Command.SET_MODE), int(self._link))
         if value == int(Mode.EMERGENCY_STOP):
@@ -736,19 +854,38 @@ class FusaiClient:
         self._ensure_open()
         self._write_frame(encode_frame(int(Command.HEARTBEAT), encode_heartbeat()))
 
-    def send_custom_message(self, text: Union[str, bytes]) -> None:
+    def send_log(self, text: Union[str, bytes]) -> None:
+        """Send a LOG CUSTOM_MESSAGE (UTF-8 body, at most 240 bytes)."""
+
+        self.send_custom_message(CustomMessageFlag.LOG, text)
+
+    def send_custom_message(
+        self,
+        flag: Union[int, CustomMessageFlag],
+        body: Union[str, bytes],
+    ) -> None:
         """Send CUSTOM_MESSAGE (0x06) on this link; the firmware relays it.
 
-        The frame is forwarded unchanged to the other physical link, so a PI
-        client reaches the BT side and a BT client reaches the PI side.
-        Fire-and-forget: the firmware sends no ACK and does not retry.  A str
-        is encoded as UTF-8 (0..63 bytes); bytes are sent unchanged.
+        DATA is [flag][body]. A str body is encoded as UTF-8; the body is at
+        most 240 bytes. Fire-and-forget: the firmware sends no ACK and does
+        not retry.
         """
 
         self._ensure_open()
         self._write_frame(
-            encode_frame(int(Command.CUSTOM_MESSAGE), encode_custom_message(text))
+            encode_frame(
+                int(Command.CUSTOM_MESSAGE),
+                encode_custom_message(flag, body),
+            )
         )
+
+    def request_puzzle_detail(self) -> None:
+        """Ask the PI for PUZZLE_DETAIL (BT link only)."""
+
+        self._ensure_open()
+        if self._link != Link.BT:
+            raise WrongLinkError(int(Command.CUSTOM_MESSAGE), int(self._link))
+        self.send_custom_message(CustomMessageFlag.PUZZLE_DETAIL, b"")
 
     # ------------------------------------------------------------------
     # state waits and snapshots
@@ -854,8 +991,31 @@ class FusaiClient:
                 self._condition.wait(remaining)
             return self._motor_status
 
+    def wait_puzzle_detail(self, timeout: float = 1.0) -> PuzzleDetail:
+        """Wait for the next PUZZLE_DETAIL response received after this call."""
+
+        deadline = time.monotonic() + float(timeout)
+        with self._condition:
+            start_seq = self._puzzle_seq
+            while self._puzzle_seq == start_seq:
+                error = self._link_error
+                if error is not None:
+                    if isinstance(error, TransportError):
+                        raise error
+                    raise TransportError("link failed: %s" % error) from error
+                if not self._opened:
+                    raise TransportError("client is not open")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise StatusTimeout(
+                        "PUZZLE_DETAIL not received within %.3f s" % timeout
+                    )
+                self._condition.wait(min(remaining, 0.1))
+            assert self._puzzle_detail is not None
+            return self._puzzle_detail
+
     def wait_custom_message(self, timeout: float = 5.0) -> CustomMessage:
-        """Wait for the next CUSTOM_MESSAGE received after this call."""
+        """Wait for the next non-puzzle CUSTOM_MESSAGE received after this call."""
 
         deadline = time.monotonic() + float(timeout)
         with self._condition:
@@ -909,10 +1069,17 @@ class FusaiClient:
 
     @property
     def custom_message(self) -> Optional[CustomMessage]:
-        """Latest CUSTOM_MESSAGE received, or None."""
+        """Latest non-puzzle CUSTOM_MESSAGE received, or None."""
 
         with self._condition:
             return self._custom_message
+
+    @property
+    def puzzle_detail(self) -> Optional[PuzzleDetail]:
+        """Latest PUZZLE_DETAIL response received, or None."""
+
+        with self._condition:
+            return self._puzzle_detail
 
     @property
     def ready(self) -> Optional[Ready]:

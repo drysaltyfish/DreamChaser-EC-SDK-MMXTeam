@@ -1,4 +1,4 @@
-"""Fusai STM32 protocol v2.0 host SDK."""
+"""Fusai STM32 protocol v2.1 host SDK."""
 
 from __future__ import annotations
 
@@ -31,6 +31,7 @@ from .constants import (
     AckMotionFlags,
     Command,
     CoordType,
+    CustomMessageFlag,
     ErrorCode,
     GimbalState,
     Link,
@@ -41,6 +42,10 @@ from .constants import (
     MAX_STREAM_POINTS,
     MOTOR_COUNT,
     Mode,
+    PUZZLE_FORMAT_VERSION,
+    PUZZLE_HEIGHT,
+    PUZZLE_POINTS_MAX,
+    PUZZLE_WIDTH,
     MotionState,
     Owner,
     ReadyFlags,
@@ -74,6 +79,8 @@ from .messages import (
     LinkStatus,
     MotorStatus,
     NackBusy,
+    PuzzleDetail,
+    PuzzlePoint,
     NackSeqLost,
     Ready,
     decode_ack,
@@ -85,9 +92,11 @@ from .messages import (
     decode_nack_busy,
     decode_motor_status,
     decode_nack_seq_lost,
+    decode_puzzle_detail,
     decode_ready,
     encode_custom_message,
     encode_heartbeat,
+    encode_puzzle_detail,
     encode_set_delta,
     encode_set_mode,
     encode_set_target,
@@ -97,7 +106,7 @@ from .messages import (
 )
 from .transport import SerialTransport, Transport
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 __all__ = [
     "Ack",
@@ -114,6 +123,7 @@ __all__ = [
     "CommandTimeout",
     "CoordType",
     "CustomMessage",
+    "CustomMessageFlag",
     "DeviceError",
     "EmergencyStop",
     "ErrorCode",
@@ -137,6 +147,10 @@ __all__ = [
     "MOTOR_COUNT",
     "Mode",
     "MotorStatus",
+    "PUZZLE_FORMAT_VERSION",
+    "PUZZLE_HEIGHT",
+    "PUZZLE_POINTS_MAX",
+    "PUZZLE_WIDTH",
     "MotionRejected",
     "MotionState",
     "NORDIC_SERVICE_UUID",
@@ -148,6 +162,8 @@ __all__ = [
     "PROTOCOL_VERSION_MINOR",
     "PROTOCOL_VERSION_STRING",
     "ProtocolError",
+    "PuzzleDetail",
+    "PuzzlePoint",
     "Ready",
     "ReadyFlags",
     "ReadyTimeout",
@@ -175,10 +191,12 @@ __all__ = [
     "decode_nack_busy",
     "decode_motor_status",
     "decode_nack_seq_lost",
+    "decode_puzzle_detail",
     "decode_ready",
     "encode_custom_message",
     "encode_frame",
     "encode_heartbeat",
+    "encode_puzzle_detail",
     "encode_set_delta",
     "encode_set_mode",
     "encode_set_target",

@@ -1,9 +1,10 @@
-"""Constants and enums for the Fusai v2.0 two-link serial protocol.
+"""Constants and enums for the Fusai v2.1 two-link serial protocol.
 
 All values in this module are wire-level values.  They are deliberately kept
 free of any hardware or OS dependency so the codec can be tested on a host.
 
-Version 2.0 splits the old single link into two physical endpoints:
+Version 2.0 split the old single link into two physical endpoints; 2.1 raises
+the frame limit so CUSTOM_MESSAGE can carry a complete maze description:
 
 * Link.PI (Raspberry Pi) carries gimbal commands and link heartbeat.
 * Link.BT (HC-05 Bluetooth SPP) carries chassis commands and link heartbeat.
@@ -16,9 +17,9 @@ from __future__ import annotations
 from enum import IntEnum, IntFlag
 
 PROTOCOL_VERSION_MAJOR = 2
-PROTOCOL_VERSION_MINOR = 0
+PROTOCOL_VERSION_MINOR = 1
 PROTOCOL_VERSION = (PROTOCOL_VERSION_MAJOR, PROTOCOL_VERSION_MINOR)
-PROTOCOL_VERSION_STRING = "2.0"
+PROTOCOL_VERSION_STRING = "2.1"
 
 DEFAULT_BAUDRATE = 115200
 
@@ -26,16 +27,28 @@ SOF_FIRST = 0xAA
 SOF_SECOND = 0x55
 EOF_BYTE = 0x0D
 
-MAX_LEN = 64
-MAX_DATA_LEN = 63
-MAX_CUSTOM_MESSAGE_LEN = 63
-MAX_WIRE_LEN = 137
+MAX_LEN = 242
+MAX_DATA_LEN = 241
+MAX_CUSTOM_MESSAGE_LEN = 240
+MAX_WIRE_LEN = 493
 
 MAX_DELTA = 80
 MAX_STREAM_POINTS = 10
 MOTOR_COUNT = 4
 
 COORD_TYPE_GIMBAL_ANGLE = 2
+
+PUZZLE_FORMAT_VERSION = 1
+PUZZLE_POINTS_MAX = 40
+PUZZLE_WIDTH = 640
+PUZZLE_HEIGHT = 380
+
+
+class CustomMessageFlag(IntEnum):
+    """Application flag carried as the first CUSTOM_MESSAGE DATA byte."""
+
+    LOG = 0x01
+    PUZZLE_DETAIL = 0x02
 
 
 class Link(IntEnum):
@@ -74,7 +87,7 @@ class Command(IntEnum):
 
 
 class Mode(IntEnum):
-    """SET_MODE payload values accepted by protocol v2.0."""
+    """SET_MODE payload values accepted by protocol v2.1."""
 
     RELEASE = 0
     TRACK_GIMBAL = 1
