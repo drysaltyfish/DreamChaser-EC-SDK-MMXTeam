@@ -33,6 +33,7 @@ from fusai_sdk import (
     BusyError,
     ChassisStatus,
     Command,
+    CustomMessage,
     DeviceError,
     EmergencyStop,
     ErrorCode,
@@ -110,6 +111,8 @@ def describe_tx(frame: Frame) -> str:
     cmd = int(frame.cmd)
     if cmd == int(Command.HEARTBEAT):
         return "心跳"
+    if cmd == int(Command.CUSTOM_MESSAGE):
+        return "CUSTOM_MESSAGE %r" % data.decode("utf-8", errors="replace")
     if cmd == int(Command.SET_MODE) and len(data) == 1:
         return "SET_MODE %s" % enum_name(Mode, data[0])
     if cmd == int(Command.SET_VELOCITY) and len(data) == 7:
@@ -145,6 +148,8 @@ def describe_rx(frame: Frame) -> str:
         message = parse_inbound(frame)
     except Exception as exc:  # noqa: BLE001 - 日志展示不能因坏帧中断
         return "解析失败: %s" % exc
+    if isinstance(message, CustomMessage):
+        return "CUSTOM_MESSAGE %r" % message.text
     if isinstance(message, Ack):
         return "ACK %s seq=%d flags=%s" % (
             command_name(message.command),

@@ -7,6 +7,7 @@ from fusai_sdk.constants import (
     AckMotionFlags,
     Command,
     CoordType,
+    MAX_CUSTOM_MESSAGE_LEN,
     Mode,
     Owner,
     ReadyFlags,
@@ -18,6 +19,7 @@ from fusai_sdk.messages import (
     Ack,
     AckMotion,
     ChassisStatus,
+    CustomMessage,
     ErrorEvent,
     GimbalStatus,
     MotorStatus,
@@ -27,12 +29,14 @@ from fusai_sdk.messages import (
     decode_ack,
     decode_ack_motion,
     decode_chassis_status,
+    decode_custom_message,
     decode_error,
     decode_gimbal_status,
     decode_motor_status,
     decode_nack_busy,
     decode_nack_seq_lost,
     decode_ready,
+    encode_custom_message,
     encode_heartbeat,
     encode_set_delta,
     encode_set_mode,
@@ -81,6 +85,35 @@ def test_stream_rejects_bad_point_count() -> None:
 
 def test_heartbeat_is_empty() -> None:
     assert encode_heartbeat() == b""
+
+
+def test_custom_message_round_trip() -> None:
+    payload = encode_custom_message("hello \u4f60\u597d")
+    assert payload == "hello \u4f60\u597d".encode("utf-8")
+
+    message = decode_custom_message(payload)
+    assert message == CustomMessage(data=payload)
+    assert message.text == "hello \u4f60\u597d"
+    assert str(message) == "hello \u4f60\u597d"
+
+
+def test_custom_message_limits_and_types() -> None:
+    assert encode_custom_message("") == b""
+    maximum = "A" * MAX_CUSTOM_MESSAGE_LEN
+    assert len(encode_custom_message(maximum)) == MAX_CUSTOM_MESSAGE_LEN
+
+    with pytest.raises(ValueError):
+        encode_custom_message("A" * (MAX_CUSTOM_MESSAGE_LEN + 1))
+    with pytest.raises(TypeError):
+        encode_custom_message(123)  # type: ignore[arg-type]
+    with pytest.raises(ProtocolError):
+        decode_custom_message(b"A" * (MAX_CUSTOM_MESSAGE_LEN + 1))
+
+
+def test_custom_message_invalid_utf8_is_replaced() -> None:
+    message = decode_custom_message(b"\xffhello")
+    assert message.data == b"\xffhello"
+    assert message.text == "\ufffdhello"
 
 
 def test_decode_ack_and_flags() -> None:
@@ -232,5 +265,8 @@ def test_parse_inbound_known_and_unknown() -> None:
     assert isinstance(parse_inbound(Frame(Command.CHASSIS_STATUS, b"\x00" * 11)), ChassisStatus)
     assert isinstance(parse_inbound(Frame(Command.READY, bytes.fromhex("02 00 05"))), Ready)
     assert isinstance(parse_inbound(Frame(Command.MOTOR_STATUS, b"\x01" + b"\x00" * 8)), MotorStatus)
+    custom = parse_inbound(Frame(Command.CUSTOM_MESSAGE, b"hi"))
+    assert isinstance(custom, CustomMessage)
+    assert custom.text == "hi"
     frame = Frame(0x11, b"")
     assert parse_inbound(frame) is frame

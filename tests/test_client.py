@@ -27,6 +27,7 @@ from fusai_sdk.exceptions import (
 )
 from fusai_sdk.framing import Frame, FrameDecoder, encode_frame
 from fusai_sdk.messages import (
+    CustomMessage,
     decode_ready,
     encode_heartbeat,
 )
@@ -103,6 +104,10 @@ def make_seq_lost(command: int, expected: int) -> bytes:
 
 def make_motor_status(mask: int, rpm: tuple[int, int, int, int]) -> bytes:
     return encode_frame(Command.MOTOR_STATUS, struct.pack("<Bhhhh", mask, *rpm))
+
+
+def make_custom_message(text: str) -> bytes:
+    return encode_frame(Command.CUSTOM_MESSAGE, text.encode("utf-8"))
 
 
 def open_client(transport: FakeTransport, **kwargs: object) -> FusaiClient:
@@ -403,6 +408,63 @@ def test_motor_status_is_delivered_to_waiter_and_callback() -> None:
     assert not status.present(3)
     assert motor_statuses and motor_statuses[-1].rpm == (120, -45, 0, 0)
     assert client.motor_status == status
+    close_client(client)
+
+
+def test_send_custom_message_writes_pi_frame() -> None:
+    transport = FakeTransport()
+    client = open_client(transport, link=Link.PI)
+
+    client.send_custom_message("hello \u4f60\u597d")
+    frames = transport.frames()
+    assert len(frames) == 1
+    assert frames[0].cmd == Command.CUSTOM_MESSAGE
+    assert frames[0].data == "hello \u4f60\u597d".encode("utf-8")
+    close_client(client)
+
+
+def test_send_custom_message_is_rejected_on_the_bt_link() -> None:
+    transport = FakeTransport()
+    client = open_client(transport, link=Link.BT)
+
+    with pytest.raises(WrongLinkError):
+        client.send_custom_message("nope")
+    assert transport.frames() == []
+    close_client(client)
+
+
+def test_custom_message_is_delivered_to_callback_and_waiter() -> None:
+    transport = FakeTransport()
+    messages = []
+    client = FusaiClient(
+        transport=transport,
+        link=Link.BT,
+        auto_heartbeat=False,
+        on_custom_message=messages.append,
+    )
+    client.open()
+    transport.writes.clear()
+
+    transport.feed(make_custom_message("hi"))
+    message = client.wait_custom_message(timeout=1.0)
+    assert isinstance(message, CustomMessage)
+    assert message.text == "hi"
+    assert client.custom_message is message
+
+    deadline = time.monotonic() + 1.0
+    while not messages and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert messages and messages[-1] is message
+    close_client(client)
+
+
+def test_custom_message_too_long_is_rejected_before_write() -> None:
+    transport = FakeTransport()
+    client = open_client(transport, link=Link.PI)
+
+    with pytest.raises(ValueError):
+        client.send_custom_message("A" * 64)
+    assert transport.frames() == []
     close_client(client)
 
 

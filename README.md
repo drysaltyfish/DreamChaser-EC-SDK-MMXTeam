@@ -1,6 +1,6 @@
 # Fusai Python SDK
 
-Fusai STM32 运动协议的宿主侧 Python 客户端，对应协议 v2.0。协议 2.0 把控制拆成两条物理
+Fusai STM32 运动协议的宿主侧 Python 客户端，对应协议 v2.0（含可选的 CUSTOM_MESSAGE 扩展）。协议 2.0 把控制拆成两条物理
 串口链路：树莓派链路（Link.PI）只控制云台，蓝牙链路（Link.BT）只控制底盘。每条链路使用
 一个独立的 `FusaiClient` 实例。SDK 面向树莓派、Windows 或任何带串口的主机，不依赖 STM32
 构建，也不会烧录固件。
@@ -80,6 +80,30 @@ with FusaiClient(
 HEARTBEAT 会让固件补发一次 READY。若仍然超时，协议本身没有查询命令，应通过读取状态帧
 确认链路是否存活。
 
+## 自定义消息（PI → 蓝牙）
+
+`CUSTOM_MESSAGE(0x06)` 是 PI → STM32 → BT 的单向透传：树莓派发送的 UTF-8 字符串
+由固件原样转发到蓝牙链路，手机侧收到同一帧。上限 63 字节；没有序号、ACK 和重传，
+BT 发送队列满时固件会丢弃。BT 链路不能发送该命令。
+
+先连手机端，再从树莓派发送（固件不缓存消息，手机不在线时消息会丢失）：
+
+~~~python
+from fusai_sdk import BleTransport, FusaiClient, Link
+
+with FusaiClient(
+    transport=BleTransport("F0:72:D1:80:FB:EB"),
+    link=Link.BT,
+    on_custom_message=lambda message: print("RX:", message.text),
+) as phone:
+    with FusaiClient("/dev/ttyAMA0", link=Link.PI) as pi:
+        pi.send_custom_message("hello from Pi")
+    print("waited:", phone.wait_custom_message(timeout=5.0).text)
+~~~
+
+`CustomMessage.data` 是线上原始字节；`.text` 按 UTF-8 解码，非法字节显示为 U+FFFD，
+不会让读线程抛异常。`send_custom_message()` 也接受 `bytes`（原样发送）。
+
 ## 示例
 
 ~~~bash
@@ -87,8 +111,8 @@ uv run python examples/basic_gimbal.py /dev/ttyAMA0 --pan 100 --tilt 200
 uv run python examples/chassis_velocity.py F0:72:D1:80:FB:EB --vx 300 --duration 3
 ~~~
 
-底盘示例会经 `SET_VELOCITY` 驱动 MotorA（`vx × 110` RPM 目标，10 ms PID 闭环）。
-`vy` 和 `wz` 会被协议接受，但当前没有对应执行器；MotorB/C/D 尚未实现。
+底盘示例会经 `SET_VELOCITY` 驱动四轮全向底盘：固件按运动学把 `vx/vy/wz` 解算成
+A/B/C/D 四轮 RPM，每轮 10 ms PID 闭环。
 
 ## API 概览
 
@@ -108,6 +132,7 @@ FusaiClient(
     on_gimbal_status=None,
     on_chassis_status=None,
     on_motor_status=None,
+    on_custom_message=None,
     on_ready=None,
     on_error=None,
 )
@@ -134,6 +159,7 @@ FusaiClient(
 | track_gimbal() | SET_MODE(1) | PI | Ack |
 | emergency_stop() | SET_MODE(3) | PI 或 BT | None，无 ACK |
 | heartbeat() | HEARTBEAT | PI 或 BT | None |
+| send_custom_message(text) | CUSTOM_MESSAGE | PI | None，无 ACK |
 
 `emergency_stop()` 绕过命令锁，因此不会排在正在等待回复的命令后面。它会让挂起命令抛出
 `EmergencyStop`，并把本客户端记录的两个序号基线都标记为未知；在之后调用 `release()`
@@ -151,6 +177,7 @@ pan/tilt 是有符号 int16，单位 0.01 度。底盘速度分量是 int16，�
 - `status`：本链路最新状态帧，即 `GimbalStatus` 或 `ChassisStatus`，没有则为 None
 - `gimbal_status` / `chassis_status`：分别取两种状态帧，没有则为 None
 - `motor_status`：最新的 MotorStatus 或 None（只有 BT 链路会收到）
+- `custom_message`：最新的 CustomMessage 或 None
 - `ready`：最新的 Ready 或 None
 - `link_error`：传输错误（如果有）
 - `is_link_alive`：最近 2 秒内收到过帧时为真（GIMBAL_STATUS 最慢 1 Hz）
@@ -159,6 +186,7 @@ pan/tilt 是有符号 int16，单位 0.01 度。底盘速度分量是 int16，�
 - `wait_gimbal_status(predicate=None, timeout)`
 - `wait_chassis_status(predicate=None, timeout)`
 - `wait_motor_status(timeout=5.0)`
+- `wait_custom_message(timeout=5.0)`：等待调用之后收到的下一条 CUSTOM_MESSAGE
 
 回调在读取线程上执行。回调应保持简短，或把工作交给应用队列。回调抛出的异常会被记录，
 不会向上传播。
@@ -263,8 +291,10 @@ uv run python tests/gui.py --port F0:72:D1:80:FB:EB
   状态变化时发往 BT；MOTOR_STATUS（0x87）以 10 Hz 只发往 BT。
 - 两个状态帧都带两条链路的心跳位：PI_HEARTBEAT_OK / BT_HEARTBEAT_OK，
   以及 PI_LINK_LOST / BT_LINK_LOST。
-- MOTOR_STATUS 的 `present_mask` 只有对应电机存在时才置位；当前固件为 0x01，
-  B/C/D 的转速字段为 0。
+- CUSTOM_MESSAGE（0x06）由 PI 发往 STM32，再由固件原样转发到 BT；DATA 为
+  0..63 字节 UTF-8，没有 ACK。
+- MOTOR_STATUS 的 `present_mask` 只有对应电机存在时才置位；当前固件为 0x0F，
+  四轮都有编码器反馈。
 - 云台限位在 STM32 的 app_config.h 中，不在本 SDK 里。不要在宿主代码里硬编码另一份
   构建的限位。
 

@@ -21,6 +21,7 @@ from .constants import (
     Command,
     CoordType,
     GimbalState,
+    MAX_CUSTOM_MESSAGE_LEN,
     MAX_DATA_LEN,
     MAX_STREAM_POINTS,
     MOTOR_COUNT,
@@ -219,6 +220,25 @@ class Ready:
 
 
 @dataclass(frozen=True)
+class CustomMessage:
+    """CUSTOM_MESSAGE (0x06), relayed from the PI link to the BT link.
+
+    ``data`` keeps the exact bytes on the wire. ``text`` decodes them as UTF-8
+    for display; invalid sequences become U+FFFD instead of raising, because
+    the firmware forwards opaque bytes without validating them.
+    """
+
+    data: bytes
+
+    @property
+    def text(self) -> str:
+        return self.data.decode("utf-8", errors="replace")
+
+    def __str__(self) -> str:
+        return self.text
+
+
+@dataclass(frozen=True)
 class MotorStatus:
     """Real-time wheel speeds in A/B/C/D order.
 
@@ -245,6 +265,7 @@ Inbound = Union[
     ChassisStatus,
     Ready,
     MotorStatus,
+    CustomMessage,
     Frame,
 ]
 
@@ -332,6 +353,23 @@ def encode_heartbeat() -> bytes:
     return b""
 
 
+def encode_custom_message(text: Union[str, bytes]) -> bytes:
+    """Encode CUSTOM_MESSAGE text as UTF-8, at most 63 bytes."""
+
+    if isinstance(text, str):
+        payload = text.encode("utf-8")
+    elif isinstance(text, (bytes, bytearray, memoryview)):
+        payload = bytes(text)
+    else:
+        raise TypeError("text must be str or bytes")
+    if len(payload) > MAX_CUSTOM_MESSAGE_LEN:
+        raise ValueError(
+            "custom message is %d bytes; maximum is %d"
+            % (len(payload), MAX_CUSTOM_MESSAGE_LEN)
+        )
+    return payload
+
+
 def decode_ack(data: bytes) -> Ack:
     _require_len(data, 3, "ACK")
     command, seq, flags = struct.unpack("<BBB", data)
@@ -408,6 +446,18 @@ def decode_motor_status(data: bytes) -> MotorStatus:
     )
 
 
+def decode_custom_message(data: bytes) -> CustomMessage:
+    """Decode a CUSTOM_MESSAGE payload (0..63 opaque UTF-8 bytes)."""
+
+    payload = bytes(data)
+    if len(payload) > MAX_CUSTOM_MESSAGE_LEN:
+        raise ProtocolError(
+            "CUSTOM_MESSAGE payload must be at most %d bytes, got %d"
+            % (MAX_CUSTOM_MESSAGE_LEN, len(payload))
+        )
+    return CustomMessage(data=payload)
+
+
 def parse_inbound(frame: Frame) -> Inbound:
     """Decode a known inbound frame; return the frame for unknown commands."""
 
@@ -430,4 +480,6 @@ def parse_inbound(frame: Frame) -> Inbound:
         return decode_ready(frame.data)
     if command == int(Command.MOTOR_STATUS):
         return decode_motor_status(frame.data)
+    if command == int(Command.CUSTOM_MESSAGE):
+        return decode_custom_message(frame.data)
     return frame

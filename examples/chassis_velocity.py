@@ -9,8 +9,8 @@ The chassis link uses a BLE 4.0 module (firmware hc05V2.3_le, GATT FFE0/FFE1).
 Pass --serial COM5 only for a legacy SPP module or a USB-UART adapter.
 
 vx/vy are -1000..1000 and omega is also -1000..1000.  The firmware clamps
-out-of-range values.  Only vx currently reaches MotorA; vy and omega are
-accepted by the protocol but have no actuator yet.
+out-of-range values and solves all three axes into A/B/C/D wheel RPM targets
+for the four-wheel omni chassis.
 """
 
 from __future__ import annotations

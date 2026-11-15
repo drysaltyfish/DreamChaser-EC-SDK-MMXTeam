@@ -23,7 +23,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from typing import Any, Callable, Optional, Sequence, Tuple
+from typing import Any, Callable, Optional, Sequence, Tuple, Union
 
 from .constants import Command, DEFAULT_BAUDRATE, Link, Mode
 from .exceptions import (
@@ -45,6 +45,7 @@ from .messages import (
     Ack,
     AckMotion,
     ChassisStatus,
+    CustomMessage,
     ErrorEvent,
     GimbalStatus,
     LinkStatus,
@@ -53,12 +54,14 @@ from .messages import (
     decode_ack,
     decode_ack_motion,
     decode_chassis_status,
+    decode_custom_message,
     decode_error,
     decode_gimbal_status,
     decode_nack_busy,
     decode_motor_status,
     decode_nack_seq_lost,
     decode_ready,
+    encode_custom_message,
     encode_heartbeat,
     encode_set_delta,
     encode_set_mode,
@@ -76,6 +79,7 @@ ChassisStatusCallback = Callable[[ChassisStatus], None]
 ReadyCallback = Callable[[Ready], None]
 ErrorCallback = Callable[[ErrorEvent], None]
 MotorStatusCallback = Callable[[MotorStatus], None]
+CustomMessageCallback = Callable[[CustomMessage], None]
 
 
 class _Pending:
@@ -118,6 +122,7 @@ class FusaiClient:
         on_gimbal_status: Optional[GimbalStatusCallback] = None,
         on_chassis_status: Optional[ChassisStatusCallback] = None,
         on_motor_status: Optional[MotorStatusCallback] = None,
+        on_custom_message: Optional[CustomMessageCallback] = None,
         on_ready: Optional[ReadyCallback] = None,
         on_error: Optional[ErrorCallback] = None,
     ) -> None:
@@ -151,6 +156,7 @@ class FusaiClient:
         self._on_gimbal_status = on_gimbal_status
         self._on_chassis_status = on_chassis_status
         self._on_motor_status = on_motor_status
+        self._on_custom_message = on_custom_message
         self._on_ready = on_ready
         self._on_error = on_error
 
@@ -170,6 +176,8 @@ class FusaiClient:
         self._chassis_status: Optional[ChassisStatus] = None
         self._ready: Optional[Ready] = None
         self._motor_status: Optional[MotorStatus] = None
+        self._custom_message: Optional[CustomMessage] = None
+        self._custom_message_seq = 0
         self._pending: Optional[_Pending] = None
 
         self._gimbal_next_seq = 0
@@ -194,6 +202,8 @@ class FusaiClient:
                 self._chassis_status = None
                 self._ready = None
                 self._motor_status = None
+                self._custom_message = None
+                self._custom_message_seq = 0
                 self._pending = None
                 self._gimbal_next_seq = 0
                 self._chassis_next_seq = 0
@@ -367,6 +377,15 @@ class FusaiClient:
                 self._motor_status = motor_status
                 self._condition.notify_all()
             self._safe_callback(self._on_motor_status, motor_status)
+            return
+
+        if command == int(Command.CUSTOM_MESSAGE):
+            message = decode_custom_message(frame.data)
+            with self._condition:
+                self._custom_message = message
+                self._custom_message_seq += 1
+                self._condition.notify_all()
+            self._safe_callback(self._on_custom_message, message)
             return
 
         if command == int(Command.ACK):
@@ -717,6 +736,21 @@ class FusaiClient:
         self._ensure_open()
         self._write_frame(encode_frame(int(Command.HEARTBEAT), encode_heartbeat()))
 
+    def send_custom_message(self, text: Union[str, bytes]) -> None:
+        """Send CUSTOM_MESSAGE (0x06) from the PI link; the firmware relays it to BT.
+
+        Fire-and-forget: the firmware sends no ACK and does not retry.  A str
+        is encoded as UTF-8 (0..63 bytes); bytes are sent unchanged.  Sending
+        on the BT link raises WrongLinkError.
+        """
+
+        self._ensure_open()
+        if self._link != Link.PI:
+            raise WrongLinkError(int(Command.CUSTOM_MESSAGE), int(self._link))
+        self._write_frame(
+            encode_frame(int(Command.CUSTOM_MESSAGE), encode_custom_message(text))
+        )
+
     # ------------------------------------------------------------------
     # state waits and snapshots
 
@@ -821,6 +855,29 @@ class FusaiClient:
                 self._condition.wait(remaining)
             return self._motor_status
 
+    def wait_custom_message(self, timeout: float = 5.0) -> CustomMessage:
+        """Wait for the next CUSTOM_MESSAGE received after this call."""
+
+        deadline = time.monotonic() + float(timeout)
+        with self._condition:
+            start_seq = self._custom_message_seq
+            while self._custom_message_seq == start_seq:
+                error = self._link_error
+                if error is not None:
+                    if isinstance(error, TransportError):
+                        raise error
+                    raise TransportError("link failed: %s" % error) from error
+                if not self._opened:
+                    raise TransportError("client is not open")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise StatusTimeout(
+                        "CUSTOM_MESSAGE not received within %.3f s" % timeout
+                    )
+                self._condition.wait(min(remaining, 0.1))
+            assert self._custom_message is not None
+            return self._custom_message
+
     @property
     def status(self) -> Optional[LinkStatus]:
         """Latest status frame of this client's own link."""
@@ -850,6 +907,13 @@ class FusaiClient:
     def motor_status(self) -> Optional[MotorStatus]:
         with self._condition:
             return self._motor_status
+
+    @property
+    def custom_message(self) -> Optional[CustomMessage]:
+        """Latest CUSTOM_MESSAGE received, or None."""
+
+        with self._condition:
+            return self._custom_message
 
     @property
     def ready(self) -> Optional[Ready]:

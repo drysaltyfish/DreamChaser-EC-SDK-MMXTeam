@@ -34,6 +34,7 @@ from .constants import (
     ErrorCode,
     GimbalState,
     Link,
+    MAX_CUSTOM_MESSAGE_LEN,
     MAX_DATA_LEN,
     MAX_DELTA,
     MAX_LEN,
@@ -67,6 +68,7 @@ from .messages import (
     Ack,
     AckMotion,
     ChassisStatus,
+    CustomMessage,
     ErrorEvent,
     GimbalStatus,
     LinkStatus,
@@ -77,12 +79,14 @@ from .messages import (
     decode_ack,
     decode_ack_motion,
     decode_chassis_status,
+    decode_custom_message,
     decode_error,
     decode_gimbal_status,
     decode_nack_busy,
     decode_motor_status,
     decode_nack_seq_lost,
     decode_ready,
+    encode_custom_message,
     encode_heartbeat,
     encode_set_delta,
     encode_set_mode,
@@ -93,7 +97,7 @@ from .messages import (
 )
 from .transport import SerialTransport, Transport
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "Ack",
@@ -109,6 +113,7 @@ __all__ = [
     "Command",
     "CommandTimeout",
     "CoordType",
+    "CustomMessage",
     "DeviceError",
     "EmergencyStop",
     "ErrorCode",
@@ -124,6 +129,7 @@ __all__ = [
     "JacobianResult",
     "Link",
     "LinkStatus",
+    "MAX_CUSTOM_MESSAGE_LEN",
     "MAX_DATA_LEN",
     "MAX_DELTA",
     "MAX_LEN",
@@ -163,12 +169,14 @@ __all__ = [
     "decode_ack",
     "decode_ack_motion",
     "decode_chassis_status",
+    "decode_custom_message",
     "decode_error",
     "decode_gimbal_status",
     "decode_nack_busy",
     "decode_motor_status",
     "decode_nack_seq_lost",
     "decode_ready",
+    "encode_custom_message",
     "encode_frame",
     "encode_heartbeat",
     "encode_set_delta",

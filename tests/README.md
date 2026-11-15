@@ -87,10 +87,8 @@ uv run python tests/gui.py --self-test
   `BUSY_REJECT` 表示这次速度没有生效。
 - 固件速度超时为 300 ms；界面停止发送速度后，底盘会自行减速到零。
 
-速度是固件归一化输入，不是 m/s。当前 `ChassisPort` 只驱动 MotorA（`vx × 110`
-RPM 目标，10 ms PID 闭环）；`vy` 和 `wz` 会被协议接受，但还没有执行器。
-MotorB/C/D 尚未实现；蓝牙链路的 READY 仍然声明 `HAS_CHASSIS`，因为它能处理
-速度命令并驱动 MotorA。
+速度是固件归一化输入，不是 m/s。固件把 `vx/vy/wz` 解算成 A/B/C/D 四轮 RPM，
+每轮 10 ms PID 闭环；蓝牙链路的 READY 始终声明 `HAS_CHASSIS`。
 
 ### 电机实时转速
 
@@ -98,7 +96,7 @@ MotorB/C/D 尚未实现；蓝牙链路的 READY 仍然声明 `HAS_CHASSIS`，因
 
 - 每个电机占一行：M A、M B、M C、M D。
 - `present_mask` 置位时显示带符号的 `±rpm`；未置位时显示“占位”。
-- 当前只实现 MotorA，所以 A 会更新，B/C/D 始终为占位。
+- 当前四轮都有编码器反馈，`present_mask` 为 0x0F，四行都会更新。
 - 断开或连接失败时所有行复位为 `-- rpm`。
 
 ### 模式与安全
@@ -124,6 +122,9 @@ MotorB/C/D 尚未实现；蓝牙链路的 READY 仍然声明 `HAS_CHASSIS`，因
 | 摘要 | 解析后的参数或 ACK/NACK/ERROR/CHASSIS_STATUS/MOTOR_STATUS 内容 |
 | 载荷 | DATA 的十六进制 |
 
+收到 PI 转发的 `CUSTOM_MESSAGE(0x06)` 时，摘要显示为 `CUSTOM_MESSAGE 'text'`，
+载荷列保留原始字节。
+
 颜色：TX 蓝色、RX 绿色、NACK 橙色、ERROR 红色。
 
 - “暂停”只停止追加显示，已经收到的帧仍保留在内存中。
@@ -139,4 +140,4 @@ MotorB/C/D 尚未实现；蓝牙链路的 READY 仍然声明 `HAS_CHASSIS`，因
   不会让界面崩溃。
 - 界面固定为蓝牙底盘链路，不包含云台目标/点动控件；云台联调请用 PI 链路示例。
 - 固件云台没有编码器反馈，其状态帧中的 pan/tilt 是模型积分值；本界面不显示云台状态。
-  MotorA 有编码器和 10 ms PID 闭环；B/C/D 尚未实现，只显示占位。
+  四轮都有编码器和 10 ms PID 闭环。
