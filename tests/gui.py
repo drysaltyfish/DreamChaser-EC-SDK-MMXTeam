@@ -491,9 +491,24 @@ class TestApp:
         )
         warning.grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
 
+        messages = ttk.LabelFrame(parent, text="自定义消息（BT → PI）", padding=8)
+        messages.pack(fill="x", pady=(8, 0))
+        self._custom_var = tk.StringVar()
+        self._custom_entry = ttk.Entry(messages, textvariable=self._custom_var)
+        self._custom_entry.pack(fill="x")
+        self._custom_send_button = ttk.Button(
+            messages, text="发送 CUSTOM_MESSAGE", command=self._send_custom_message
+        )
+        self._custom_send_button.pack(fill="x", pady=(4, 0))
+        ttk.Label(
+            messages,
+            text="上限 63 字节；固件转发到 PI，无 ACK。",
+            style="Hint.TLabel",
+        ).pack(anchor="w", pady=(4, 0))
+
         self._hardware_hint = ttk.Label(
             parent,
-            text="注意：本界面连接蓝牙链路（UART5），只发送 SET_VELOCITY 等底盘命令；云台命令会回 WRONG_LINK。",
+            text="注意：本界面连接蓝牙链路（UART5），发送 SET_VELOCITY、自定义消息等 BT 命令；云台命令会回 WRONG_LINK。",
             style="Hint.TLabel",
             wraplength=320,
         )
@@ -505,6 +520,8 @@ class TestApp:
             self._stop_button,
             self._release_button,
             self._estop_button,
+            self._custom_entry,
+            self._custom_send_button,
         ]
         self._scales = [child for child in speed.winfo_children() if isinstance(child, tk.Scale)]
         for child in speed.winfo_children():
@@ -675,6 +692,19 @@ class TestApp:
         self._velocity_busy = True
         self._worker.submit("stop", client.stop_chassis)
         self._set_message("发送停止命令（新序号）...")
+
+    def _send_custom_message(self) -> None:
+        client = self._client
+        if not self._connected or client is None:
+            self._set_message("请先连接蓝牙")
+            return
+        text = self._custom_var.get()
+        try:
+            client.send_custom_message(text)
+        except Exception as exc:  # noqa: BLE001 - report every failure in the status bar
+            self._set_message("发送 CUSTOM_MESSAGE 失败: %s" % self._format_exception(exc))
+            return
+        self._set_message("已发送 CUSTOM_MESSAGE（%d 字节）" % len(text.encode("utf-8")))
 
     def _release(self) -> None:
         client = self._client

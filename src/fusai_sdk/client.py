@@ -737,16 +737,15 @@ class FusaiClient:
         self._write_frame(encode_frame(int(Command.HEARTBEAT), encode_heartbeat()))
 
     def send_custom_message(self, text: Union[str, bytes]) -> None:
-        """Send CUSTOM_MESSAGE (0x06) from the PI link; the firmware relays it to BT.
+        """Send CUSTOM_MESSAGE (0x06) on this link; the firmware relays it.
 
+        The frame is forwarded unchanged to the other physical link, so a PI
+        client reaches the BT side and a BT client reaches the PI side.
         Fire-and-forget: the firmware sends no ACK and does not retry.  A str
-        is encoded as UTF-8 (0..63 bytes); bytes are sent unchanged.  Sending
-        on the BT link raises WrongLinkError.
+        is encoded as UTF-8 (0..63 bytes); bytes are sent unchanged.
         """
 
         self._ensure_open()
-        if self._link != Link.PI:
-            raise WrongLinkError(int(Command.CUSTOM_MESSAGE), int(self._link))
         self._write_frame(
             encode_frame(int(Command.CUSTOM_MESSAGE), encode_custom_message(text))
         )

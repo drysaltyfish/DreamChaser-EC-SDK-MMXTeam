@@ -90,6 +90,12 @@ uv run python tests/gui.py --self-test
 速度是固件归一化输入，不是 m/s。固件把 `vx/vy/wz` 解算成 A/B/C/D 四轮 RPM，
 每轮 10 ms PID 闭环；蓝牙链路的 READY 始终声明 `HAS_CHASSIS`。
 
+### 自定义消息
+
+“自定义消息（BT → PI）”输入框发送 `CUSTOM_MESSAGE(0x06)`。固件把它原样转发到
+树莓派链路，没有 ACK；上限 63 字节，超长会在状态栏报错且不会写入。收到的
+CUSTOM_MESSAGE（PI → BT）会显示在帧日志的摘要列。
+
 ### 电机实时转速
 
 “电机实时转速（RPM）”面板显示固件 10 Hz 上报的 `MOTOR_STATUS`：

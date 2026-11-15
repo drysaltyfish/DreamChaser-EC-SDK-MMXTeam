@@ -80,13 +80,13 @@ with FusaiClient(
 HEARTBEAT 会让固件补发一次 READY。若仍然超时，协议本身没有查询命令，应通过读取状态帧
 确认链路是否存活。
 
-## 自定义消息（PI → 蓝牙）
+## 自定义消息（PI ↔ 蓝牙）
 
-`CUSTOM_MESSAGE(0x06)` 是 PI → STM32 → BT 的单向透传：树莓派发送的 UTF-8 字符串
-由固件原样转发到蓝牙链路，手机侧收到同一帧。上限 63 字节；没有序号、ACK 和重传，
-BT 发送队列满时固件会丢弃。BT 链路不能发送该命令。
+`CUSTOM_MESSAGE(0x06)` 是双向透传：任一条链路发送的 UTF-8 字符串由固件原样转发到
+另一条链路，PI 与手机都能收。上限 63 字节；没有序号、ACK 和重传，目标链路发送队列
+满时固件会丢弃。
 
-先连手机端，再从树莓派发送（固件不缓存消息，手机不在线时消息会丢失）：
+先连接接收端再发送（固件不缓存消息，接收端不在线时消息会丢失）：
 
 ~~~python
 from fusai_sdk import BleTransport, FusaiClient, Link
@@ -94,11 +94,14 @@ from fusai_sdk import BleTransport, FusaiClient, Link
 with FusaiClient(
     transport=BleTransport("F0:72:D1:80:FB:EB"),
     link=Link.BT,
-    on_custom_message=lambda message: print("RX:", message.text),
+    on_custom_message=lambda message: print("phone RX:", message.text),
 ) as phone:
     with FusaiClient("/dev/ttyAMA0", link=Link.PI) as pi:
         pi.send_custom_message("hello from Pi")
-    print("waited:", phone.wait_custom_message(timeout=5.0).text)
+        print("phone got:", phone.wait_custom_message(timeout=5.0).text)
+
+        phone.send_custom_message("hello from phone")
+        print("pi got:", pi.wait_custom_message(timeout=5.0).text)
 ~~~
 
 `CustomMessage.data` 是线上原始字节；`.text` 按 UTF-8 解码，非法字节显示为 U+FFFD，
@@ -159,7 +162,7 @@ FusaiClient(
 | track_gimbal() | SET_MODE(1) | PI | Ack |
 | emergency_stop() | SET_MODE(3) | PI 或 BT | None，无 ACK |
 | heartbeat() | HEARTBEAT | PI 或 BT | None |
-| send_custom_message(text) | CUSTOM_MESSAGE | PI | None，无 ACK |
+| send_custom_message(text) | CUSTOM_MESSAGE | PI 或 BT | None，无 ACK |
 
 `emergency_stop()` 绕过命令锁，因此不会排在正在等待回复的命令后面。它会让挂起命令抛出
 `EmergencyStop`，并把本客户端记录的两个序号基线都标记为未知；在之后调用 `release()`
@@ -291,7 +294,7 @@ uv run python tests/gui.py --port F0:72:D1:80:FB:EB
   状态变化时发往 BT；MOTOR_STATUS（0x87）以 10 Hz 只发往 BT。
 - 两个状态帧都带两条链路的心跳位：PI_HEARTBEAT_OK / BT_HEARTBEAT_OK，
   以及 PI_LINK_LOST / BT_LINK_LOST。
-- CUSTOM_MESSAGE（0x06）由 PI 发往 STM32，再由固件原样转发到 BT；DATA 为
+- CUSTOM_MESSAGE（0x06）任一条链路发送，固件原样转发到另一条链路；DATA 为
   0..63 字节 UTF-8，没有 ACK。
 - MOTOR_STATUS 的 `present_mask` 只有对应电机存在时才置位；当前固件为 0x0F，
   四轮都有编码器反馈。

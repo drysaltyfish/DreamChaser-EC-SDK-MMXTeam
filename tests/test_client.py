@@ -423,22 +423,25 @@ def test_send_custom_message_writes_pi_frame() -> None:
     close_client(client)
 
 
-def test_send_custom_message_is_rejected_on_the_bt_link() -> None:
+def test_send_custom_message_writes_bt_frame() -> None:
     transport = FakeTransport()
     client = open_client(transport, link=Link.BT)
 
-    with pytest.raises(WrongLinkError):
-        client.send_custom_message("nope")
-    assert transport.frames() == []
+    client.send_custom_message("from phone")
+    frames = transport.frames()
+    assert len(frames) == 1
+    assert frames[0].cmd == Command.CUSTOM_MESSAGE
+    assert frames[0].data == b"from phone"
     close_client(client)
 
 
-def test_custom_message_is_delivered_to_callback_and_waiter() -> None:
+@pytest.mark.parametrize("link", [Link.PI, Link.BT])
+def test_custom_message_is_delivered_to_callback_and_waiter(link: Link) -> None:
     transport = FakeTransport()
     messages = []
     client = FusaiClient(
         transport=transport,
-        link=Link.BT,
+        link=link,
         auto_heartbeat=False,
         on_custom_message=messages.append,
     )
