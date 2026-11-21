@@ -3,8 +3,12 @@ import struct
 import pytest
 
 from fusai_sdk.constants import (
+    ARM_JOINT_COUNT,
+    PROTOCOL_VERSION,
+    PROTOCOL_VERSION_STRING,
     AckFlags,
     AckMotionFlags,
+    ArmState,
     Command,
     CoordType,
     CustomMessageFlag,
@@ -22,6 +26,7 @@ from fusai_sdk.framing import Frame
 from fusai_sdk.messages import (
     Ack,
     AckMotion,
+    ArmStatus,
     ChassisStatus,
     CustomMessage,
     ErrorEvent,
@@ -34,6 +39,7 @@ from fusai_sdk.messages import (
     Ready,
     decode_ack,
     decode_ack_motion,
+    decode_arm_status,
     decode_chassis_status,
     decode_custom_message,
     decode_error,
@@ -44,8 +50,10 @@ from fusai_sdk.messages import (
     decode_puzzle_detail,
     decode_ready,
     encode_custom_message,
+    encode_get_arm_positions,
     encode_heartbeat,
     encode_puzzle_detail,
+    encode_set_arm_angles,
     encode_set_delta,
     encode_set_mode,
     encode_set_target,
@@ -74,8 +82,34 @@ def test_set_mode_accepts_only_documented_values() -> None:
     assert encode_set_mode(Mode.RELEASE) == b"\x00"
     assert encode_set_mode(Mode.TRACK_GIMBAL) == b"\x01"
     assert encode_set_mode(Mode.EMERGENCY_STOP) == b"\x03"
+    assert encode_set_mode(Mode.ARM) == b"\x04"
     with pytest.raises(ValueError):
         encode_set_mode(2)
+
+
+def test_protocol_version_is_2_2() -> None:
+    assert PROTOCOL_VERSION == (2, 2)
+    assert PROTOCOL_VERSION_STRING == "2.2"
+
+
+def test_set_arm_angles_payload_shape() -> None:
+    data = encode_set_arm_angles(5, -1, 2, -3, 4, 5)
+    assert len(data) == 11
+    assert data == bytes.fromhex("05 FF FF 02 00 FD FF 04 00 05 00")
+    assert struct.unpack("<Bhhhhh", data) == (5, -1, 2, -3, 4, 5)
+
+
+def test_set_arm_angles_rejects_non_int16_values() -> None:
+    with pytest.raises(ValueError):
+        encode_set_arm_angles(0, 0, 0, 0, 0, 0x8000)
+    with pytest.raises(ValueError):
+        encode_set_arm_angles(0, -0x8001, 0, 0, 0, 0)
+    with pytest.raises(ValueError):
+        encode_set_arm_angles(256, 0, 0, 0, 0, 0)
+
+
+def test_get_arm_positions_has_empty_payload() -> None:
+    assert encode_get_arm_positions() == b""
 
 
 def test_stream_payload_shape_and_limit() -> None:
@@ -265,6 +299,55 @@ def test_chassis_status_round_trip() -> None:
     assert status.owner_name == "CHASSIS"
 
 
+def test_arm_status_round_trip() -> None:
+    payload = struct.pack(
+        "<BBhhhhhHB",
+        int(ArmState.ACTIVE),
+        int(Owner.ARM),
+        -90,
+        1000,
+        -2000,
+        45,
+        300,
+        9,
+        StatusFlags.BT_HEARTBEAT_OK | StatusFlags.ARM_NOT_COMMANDED,
+    )
+    assert len(payload) == 15
+    status = decode_arm_status(payload)
+    assert status == ArmStatus(
+        arm_state=int(ArmState.ACTIVE),
+        owner=int(Owner.ARM),
+        yaw=-90,
+        joint1=1000,
+        joint2=-2000,
+        joint3=45,
+        gripper=300,
+        error_count=9,
+        flags=0x90,
+    )
+    assert status.arm_state_name == "ACTIVE"
+    assert status.owner_name == "ARM"
+    assert status.heartbeat_ok
+    assert status.bt_heartbeat_ok
+    assert not status.pi_heartbeat_ok
+    assert not status.link_lost
+    assert status.not_commanded
+    assert not status.emergency
+    assert ARM_JOINT_COUNT == 5
+
+    with pytest.raises(ProtocolError):
+        decode_arm_status(payload[:-1])
+    with pytest.raises(ProtocolError):
+        decode_arm_status(payload + b"\x00")
+
+
+def test_arm_status_labels_unknown_values() -> None:
+    status = ArmStatus(9, 9, 0, 0, 0, 0, 0, 0, 0)
+    assert status.arm_state_name == "9"
+    assert status.owner_name == "9"
+    assert not status.not_commanded
+
+
 def test_status_enum_labels_and_unknown_values() -> None:
     gimbal = GimbalStatus(9, 9, 0, 0, 0, 0)
     assert gimbal.owner_name == "9"
@@ -276,18 +359,20 @@ def test_status_enum_labels_and_unknown_values() -> None:
 
 
 def test_ready_and_flags() -> None:
-    ready = decode_ready(bytes.fromhex("02 01 07"))
+    ready = decode_ready(bytes.fromhex("02 02 0F"))
     assert ready == Ready(
         2,
-        1,
+        2,
         ReadyFlags.HAS_GIMBAL
         | ReadyFlags.HAS_CHASSIS
-        | ReadyFlags.HAS_MOTOR_TELEMETRY,
+        | ReadyFlags.HAS_MOTOR_TELEMETRY
+        | ReadyFlags.HAS_ARM,
     )
-    assert ready.version == (2, 1)
+    assert ready.version == (2, 2)
     assert ready.has_gimbal
     assert ready.has_chassis
     assert ready.has_motor_telemetry
+    assert ready.has_arm
 
 
 def test_motor_status_round_trip() -> None:
@@ -309,6 +394,7 @@ def test_bad_lengths_raise_protocol_error() -> None:
         decode_error,
         decode_gimbal_status,
         decode_chassis_status,
+        decode_arm_status,
         decode_ready,
         decode_motor_status,
         decode_custom_message,
@@ -327,7 +413,8 @@ def test_parse_inbound_known_and_unknown() -> None:
     assert isinstance(parse_inbound(Frame(Command.ERROR, bytes.fromhex("04 00"))), ErrorEvent)
     assert isinstance(parse_inbound(Frame(Command.GIMBAL_STATUS, b"\x00" * 9)), GimbalStatus)
     assert isinstance(parse_inbound(Frame(Command.CHASSIS_STATUS, b"\x00" * 11)), ChassisStatus)
-    assert isinstance(parse_inbound(Frame(Command.READY, bytes.fromhex("02 01 05"))), Ready)
+    assert isinstance(parse_inbound(Frame(Command.ARM_STATUS, b"\x00" * 15)), ArmStatus)
+    assert isinstance(parse_inbound(Frame(Command.READY, bytes.fromhex("02 02 05"))), Ready)
     assert isinstance(parse_inbound(Frame(Command.MOTOR_STATUS, b"\x01" + b"\x00" * 8)), MotorStatus)
     custom = parse_inbound(Frame(Command.CUSTOM_MESSAGE, b"\x01hi"))
     assert isinstance(custom, CustomMessage)

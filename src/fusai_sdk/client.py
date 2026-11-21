@@ -8,10 +8,11 @@ client with an on_puzzle_request callback, one puzzle worker thread:
 * the puzzle worker turns PUZZLE_DETAIL requests into responses without
   blocking the reader.
 
-One client instance drives one physical link.  Protocol 2.1 keeps the 2.0
+One client instance drives one physical link.  Protocol 2.2 keeps the 2.0
 two-link split: the Raspberry Pi link (Link.PI) controls the gimbal, and the
-Bluetooth link (Link.BT) controls the chassis.  A client refuses commands that
-belong to the other link with WrongLinkError before anything is written.
+Bluetooth link (Link.BT) controls the chassis and the five-servo arm.  A
+client refuses commands that belong to the other link with WrongLinkError
+before anything is written.
 
 Commands are serialized by one lock, so the SDK never has two command
 transactions in flight.  Sequence numbers mirror the firmware's rules and are
@@ -48,6 +49,7 @@ from .framing import Frame, FrameDecoder, encode_frame
 from .messages import (
     Ack,
     AckMotion,
+    ArmStatus,
     ChassisStatus,
     CustomMessage,
     ErrorEvent,
@@ -58,6 +60,7 @@ from .messages import (
     Ready,
     decode_ack,
     decode_ack_motion,
+    decode_arm_status,
     decode_chassis_status,
     decode_custom_message,
     decode_error,
@@ -68,8 +71,10 @@ from .messages import (
     decode_puzzle_detail,
     decode_ready,
     encode_custom_message,
+    encode_get_arm_positions,
     encode_heartbeat,
     encode_puzzle_detail,
+    encode_set_arm_angles,
     encode_set_delta,
     encode_set_mode,
     encode_set_target,
@@ -83,12 +88,15 @@ _LOG = logging.getLogger(__name__)
 StatusCallback = Callable[[LinkStatus], None]
 GimbalStatusCallback = Callable[[GimbalStatus], None]
 ChassisStatusCallback = Callable[[ChassisStatus], None]
+ArmStatusCallback = Callable[[ArmStatus], None]
 ReadyCallback = Callable[[Ready], None]
 ErrorCallback = Callable[[ErrorEvent], None]
 MotorStatusCallback = Callable[[MotorStatus], None]
 CustomMessageCallback = Callable[[CustomMessage], None]
 PuzzleDetailCallback = Callable[[PuzzleDetail], None]
 PuzzleRequestCallback = Callable[[], Optional[PuzzleDetail]]
+
+_ARM_JOINT_NAMES = ("yaw", "joint1", "joint2", "joint3", "gripper")
 
 
 class _Pending:
@@ -103,15 +111,15 @@ class _Pending:
 
 
 class FusaiClient:
-    """Thread-safe, synchronous host-side client for protocol v2.1.
+    """Thread-safe, synchronous host-side client for protocol v2.2.
 
     Provide either port (a pyserial port name such as /dev/ttyAMA0 or COM5) or
     transport (a custom Transport, useful for tests).  The constructor does not
     open the link; call open() or use the object as a context manager.
 
     link selects the physical endpoint: Link.PI (Raspberry Pi, gimbal) or
-    Link.BT (Bluetooth, chassis).  Each endpoint gets its own client and its
-    own serial port.
+    Link.BT (Bluetooth, chassis and arm).  Each endpoint gets its own client
+    and its own serial port.
 
     CUSTOM_MESSAGE is relayed to the other link by the firmware.  A PI client
     answers PUZZLE_DETAIL requests; a BT client sends them and receives the
@@ -134,6 +142,7 @@ class FusaiClient:
         on_status: Optional[StatusCallback] = None,
         on_gimbal_status: Optional[GimbalStatusCallback] = None,
         on_chassis_status: Optional[ChassisStatusCallback] = None,
+        on_arm_status: Optional[ArmStatusCallback] = None,
         on_motor_status: Optional[MotorStatusCallback] = None,
         on_custom_message: Optional[CustomMessageCallback] = None,
         on_puzzle_detail: Optional[PuzzleDetailCallback] = None,
@@ -170,6 +179,7 @@ class FusaiClient:
         self._on_status = on_status
         self._on_gimbal_status = on_gimbal_status
         self._on_chassis_status = on_chassis_status
+        self._on_arm_status = on_arm_status
         self._on_motor_status = on_motor_status
         self._on_custom_message = on_custom_message
         self._on_puzzle_detail = on_puzzle_detail
@@ -191,6 +201,9 @@ class FusaiClient:
 
         self._gimbal_status: Optional[GimbalStatus] = None
         self._chassis_status: Optional[ChassisStatus] = None
+        self._arm_status: Optional[ArmStatus] = None
+        self._arm_status_seq = 0
+        self._arm_targets: Optional[Tuple[int, int, int, int, int]] = None
         self._ready: Optional[Ready] = None
         self._motor_status: Optional[MotorStatus] = None
         self._custom_message: Optional[CustomMessage] = None
@@ -203,8 +216,11 @@ class FusaiClient:
 
         self._gimbal_next_seq = 0
         self._chassis_next_seq = 0
+        self._arm_next_seq = 0
         self._gimbal_seq_unknown = False
         self._chassis_seq_unknown = False
+        self._arm_seq_unknown = False
+        self._in_arm_mode = False
 
     # ------------------------------------------------------------------
     # lifecycle
@@ -221,6 +237,9 @@ class FusaiClient:
                 self._last_rx = 0.0
                 self._gimbal_status = None
                 self._chassis_status = None
+                self._arm_status = None
+                self._arm_status_seq = 0
+                self._arm_targets = None
                 self._ready = None
                 self._motor_status = None
                 self._custom_message = None
@@ -230,8 +249,11 @@ class FusaiClient:
                 self._pending = None
                 self._gimbal_next_seq = 0
                 self._chassis_next_seq = 0
+                self._arm_next_seq = 0
                 self._gimbal_seq_unknown = False
                 self._chassis_seq_unknown = False
+                self._arm_seq_unknown = False
+                self._in_arm_mode = False
             self._stop.clear()
             self._transport.open()
             self._opened = True
@@ -486,6 +508,27 @@ class FusaiClient:
             self._safe_callback(self._on_status, chassis_status)
             return
 
+        if command == int(Command.ARM_STATUS):
+            arm_status = decode_arm_status(frame.data)
+            with self._condition:
+                self._arm_status = arm_status
+                self._arm_status_seq += 1
+                # The five angles are only a usable "previous target" once the
+                # firmware has accepted a SET_ARM_ANGLES.  A NOT_COMMANDED
+                # status reports the model's reset zeros, which say nothing
+                # about where the arm physically is.
+                if not arm_status.not_commanded:
+                    self._arm_targets = (
+                        arm_status.yaw,
+                        arm_status.joint1,
+                        arm_status.joint2,
+                        arm_status.joint3,
+                        arm_status.gripper,
+                    )
+                self._condition.notify_all()
+            self._safe_callback(self._on_arm_status, arm_status)
+            return
+
         if command == int(Command.READY):
             ready = decode_ready(frame.data)
             with self._condition:
@@ -725,6 +768,93 @@ class FusaiClient:
                 self._chassis_seq_unknown = False
                 return response
 
+    def _arm_transaction(
+        self,
+        build: Callable[[int, Tuple[int, int, int, int, int]], bytes],
+        command: int,
+        angles: Tuple[
+            Optional[int],
+            Optional[int],
+            Optional[int],
+            Optional[int],
+            Optional[int],
+        ],
+    ) -> Ack:
+        with self._command_lock:
+            self._ensure_open()
+            if self._link != Link.BT:
+                raise WrongLinkError(command, int(self._link))
+
+            # Resolve omissions and validate int16 under the command lock, so
+            # concurrent callers cannot race the remembered five-tuple.
+            values = self._resolve_arm_angles(angles)
+
+            if self._arm_seq_unknown:
+                raise SequenceUnknownError(
+                    "previous timeout left the arm sequence unknown; "
+                    "call exit_arm_mode() (SET_MODE 0) to resynchronize"
+                )
+
+            resyncs = 0
+            while True:
+                seq = self._arm_next_seq
+                frame = encode_frame(command, build(seq, values))
+                try:
+                    response = self._exchange(frame, command, seq)
+                except SequenceLostError as exc:
+                    if not self._resync_on_seq_lost or resyncs >= 2:
+                        raise
+                    self._arm_next_seq = exc.expected_seq & 0xFF
+                    resyncs += 1
+                    continue
+                except CommandTimeout:
+                    self._arm_seq_unknown = True
+                    raise
+
+                if not isinstance(response, Ack):
+                    raise ProtocolError("unexpected response for arm command")
+                if not response.accepted:
+                    raise MotionRejected(seq, None, response.flags)
+                self._arm_next_seq = (seq + 1) & 0xFF
+                with self._condition:
+                    self._arm_targets = values
+                return response
+
+    def _resolve_arm_angles(
+        self,
+        values: Tuple[
+            Optional[int],
+            Optional[int],
+            Optional[int],
+            Optional[int],
+            Optional[int],
+        ],
+    ) -> Tuple[int, int, int, int, int]:
+        with self._condition:
+            remembered = self._arm_targets
+
+        resolved: list[Optional[int]] = []
+        missing: list[str] = []
+        for index, name in enumerate(_ARM_JOINT_NAMES):
+            value = values[index]
+            if value is None:
+                if remembered is None:
+                    missing.append(name)
+                else:
+                    value = remembered[index]
+            resolved.append(value)
+
+        if missing:
+            raise ValueError(
+                "all five arm angles are required when no previous target is "
+                "known; missing: %s" % ", ".join(missing)
+            )
+
+        for name, value in zip(_ARM_JOINT_NAMES, resolved):
+            if not isinstance(value, int) or not -0x8000 <= value <= 0x7FFF:
+                raise ValueError("%s must be an int16" % name)
+        return (resolved[0], resolved[1], resolved[2], resolved[3], resolved[4])
+
     # ------------------------------------------------------------------
     # public commands
 
@@ -751,6 +881,68 @@ class FusaiClient:
             lambda seq: encode_set_target_stream(seq, points),
             int(Command.SET_TARGET_STREAM),
         )
+
+    def set_arm_angles(
+        self,
+        yaw: Optional[int] = None,
+        joint1: Optional[int] = None,
+        joint2: Optional[int] = None,
+        joint3: Optional[int] = None,
+        gripper: Optional[int] = None,
+    ) -> Ack:
+        """Command the five arm servos; None keeps the previous target.
+
+        The first command must provide all five int16 angles.  Later commands
+        may omit any joint whose last target is already known, either from a
+        previous SET_ARM_ANGLES or from an ARM_STATUS feedback frame.
+        """
+
+        command = int(Command.SET_ARM_ANGLES)
+        if self._link != Link.BT:
+            raise WrongLinkError(command, int(self._link))
+        return self._arm_transaction(
+            lambda seq, values: encode_set_arm_angles(seq, *values),
+            command,
+            (yaw, joint1, joint2, joint3, gripper),
+        )
+
+    def get_arm_positions(self, timeout: Optional[float] = None) -> ArmStatus:
+        """Send GET_ARM_POSITIONS and wait for the ARM_STATUS reply.
+
+        ARM_STATUS has no sequence number and is never pushed periodically, so
+        any new status frame received after the request belongs to this call.
+        """
+
+        command = int(Command.GET_ARM_POSITIONS)
+        wait_timeout = self._command_timeout if timeout is None else float(timeout)
+        if self._link != Link.BT:
+            raise WrongLinkError(command, int(self._link))
+
+        with self._command_lock:
+            self._ensure_open()
+
+            with self._condition:
+                start_seq = self._arm_status_seq
+            self._write_frame(
+                encode_frame(command, encode_get_arm_positions())
+            )
+
+            deadline = time.monotonic() + wait_timeout
+            with self._condition:
+                while self._arm_status_seq == start_seq:
+                    error = self._link_error
+                    if error is not None:
+                        if isinstance(error, TransportError):
+                            raise error
+                        raise TransportError("link failed: %s" % error) from error
+                    if not self._opened:
+                        raise TransportError("client is not open")
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise CommandTimeout(command, 0, 1)
+                    self._condition.wait(remaining)
+                assert self._arm_status is not None
+                return self._arm_status
 
     def set_velocity(self, vx: int, vy: int, omega: int) -> AckMotion:
         """Set normalized chassis velocity components in -1000..1000.
@@ -779,9 +971,12 @@ class FusaiClient:
             int(Mode.RELEASE),
             int(Mode.TRACK_GIMBAL),
             int(Mode.EMERGENCY_STOP),
+            int(Mode.ARM),
         ):
-            raise ValueError("mode must be 0, 1, or 3 in protocol v2.1")
+            raise ValueError("mode must be 0, 1, 3, or 4 in protocol v2.2")
         if value == int(Mode.TRACK_GIMBAL) and self._link != Link.PI:
+            raise WrongLinkError(int(Command.SET_MODE), int(self._link))
+        if value == int(Mode.ARM) and self._link != Link.BT:
             raise WrongLinkError(int(Command.SET_MODE), int(self._link))
         if value == int(Mode.EMERGENCY_STOP):
             self.emergency_stop()
@@ -798,13 +993,24 @@ class FusaiClient:
 
             if value == int(Mode.RELEASE):
                 # The firmware only clears the sequence baseline of the link
-                # that issued the release, so mirror that per-link rule.
+                # that issued the release, so mirror that per-link rule.  The
+                # Bluetooth release frees both the chassis and the arm.
                 if self._link == Link.PI:
                     self._gimbal_next_seq = 0
                     self._gimbal_seq_unknown = False
                 else:
                     self._chassis_next_seq = 0
                     self._chassis_seq_unknown = False
+                    self._arm_next_seq = 0
+                    self._arm_seq_unknown = False
+                self._in_arm_mode = False
+            elif value == int(Mode.ARM):
+                # Entering the arm mode resets the firmware arm baseline, but
+                # a repeated SET_MODE(4) is an idempotent no-op and keeps it.
+                if not self._in_arm_mode:
+                    self._arm_next_seq = 0
+                    self._arm_seq_unknown = False
+                    self._in_arm_mode = True
             else:
                 self._gimbal_next_seq = 0
                 self._gimbal_seq_unknown = False
@@ -826,6 +1032,23 @@ class FusaiClient:
             raise ProtocolError("SET_MODE(1) unexpectedly had no response")
         return response
 
+    def enter_arm_mode(self) -> Ack:
+        """SET_MODE(4): give motion ownership to the arm (Bluetooth only)."""
+
+        response = self.set_mode(int(Mode.ARM))
+        if response is None:
+            raise ProtocolError("SET_MODE(4) unexpectedly had no response")
+        return response
+
+    def exit_arm_mode(self) -> Ack:
+        """SET_MODE(0): release motion ownership; on Bluetooth this also
+        releases the chassis and resets both sequence baselines."""
+
+        response = self.set_mode(int(Mode.RELEASE))
+        if response is None:
+            raise ProtocolError("SET_MODE(0) unexpectedly had no response")
+        return response
+
     def emergency_stop(self) -> None:
         """SET_MODE(3): immediate emergency stop, no ACK is sent by firmware.
 
@@ -844,6 +1067,8 @@ class FusaiClient:
                 pending.event.set()
             self._gimbal_seq_unknown = True
             self._chassis_seq_unknown = True
+            self._arm_seq_unknown = True
+            self._in_arm_mode = False
             self._condition.notify_all()
 
         self._write_frame(encode_frame(int(Command.SET_MODE), encode_set_mode(3)))
@@ -970,6 +1195,37 @@ class FusaiClient:
 
         return self._wait_for_status(Link.BT, predicate, timeout, "CHASSIS_STATUS")  # type: ignore[return-value]
 
+    def wait_arm_status(
+        self,
+        predicate: Optional[Callable[[ArmStatus], bool]] = None,
+        timeout: float = 5.0,
+    ) -> ArmStatus:
+        """Wait for an ARM_STATUS received on this client (normally Link.BT)."""
+
+        deadline = time.monotonic() + float(timeout)
+        while True:
+            with self._condition:
+                status = self._arm_status
+                error = self._link_error
+                opened = self._opened
+
+            if error is not None:
+                if isinstance(error, TransportError):
+                    raise error
+                raise TransportError("link failed: %s" % error) from error
+            if not opened:
+                raise TransportError("client is not open")
+            if status is not None and (predicate is None or predicate(status)):
+                return status
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise StatusTimeout(
+                    "ARM_STATUS not received within %.3f s" % timeout
+                )
+            with self._condition:
+                self._condition.wait(min(remaining, 0.1))
+
     def wait_motor_status(self, timeout: float = 5.0) -> MotorStatus:
         """Wait for the next MOTOR_STATUS frame."""
 
@@ -1055,6 +1311,13 @@ class FusaiClient:
     def chassis_status(self) -> Optional[ChassisStatus]:
         with self._condition:
             return self._chassis_status
+
+    @property
+    def arm_status(self) -> Optional[ArmStatus]:
+        """Latest ARM_STATUS received, or None before the first GET reply."""
+
+        with self._condition:
+            return self._arm_status
 
     @property
     def link(self) -> Link:

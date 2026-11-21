@@ -1,9 +1,9 @@
 # Fusai Python SDK
 
-Fusai STM32 运动协议的宿主侧 Python 客户端，对应协议 v2.1。协议 2.0 把控制拆成两条物理
-串口链路：树莓派链路（Link.PI）只控制云台，蓝牙链路（Link.BT）只控制底盘。每条链路使用
-一个独立的 `FusaiClient` 实例。SDK 面向树莓派、Windows 或任何带串口的主机，不依赖 STM32
-构建，也不会烧录固件。
+Fusai STM32 运动协议的宿主侧 Python 客户端，对应协议 v2.2。协议 2.0 把控制拆成两条物理
+串口链路：树莓派链路（Link.PI）只控制云台，蓝牙链路（Link.BT）控制底盘和五舵机机械臂。
+每条链路使用一个独立的 `FusaiClient` 实例。SDK 面向树莓派、Windows 或任何带串口的主机，
+不依赖 STM32 构建，也不会烧录固件。
 
 线格式、命令集、仲裁规则和安全行为见 [../docs/protocol.md](../docs/protocol.md)。
 本包只镜像这些字节，不发明私有命令。
@@ -62,6 +62,39 @@ with FusaiClient(
     print(status.velocity_x, status.motion_state_name)
     chassis.stop_chassis()
 ~~~
+
+## 机械臂（仅蓝牙）
+
+协议 2.2 增加了 5 舵机机械臂（yaw, joint1, joint2, joint3, gripper），由 BT 链路独占
+控制；在 PI 链路上调用 `set_arm_angles()` / `get_arm_positions()` /
+`enter_arm_mode()` 会在写入前抛 `WrongLinkError`。
+
+~~~python
+from fusai_sdk import BleTransport, FusaiClient, Link
+
+with FusaiClient(
+    transport=BleTransport("F0:72:D1:80:FB:EB"),
+    link=Link.BT,
+    on_arm_status=lambda status: print("arm:", status.arm_state_name),
+) as arm:
+    arm.enter_arm_mode()             # SET_MODE(4)
+    ack = arm.set_arm_angles(0, 100, -50, 20, 400)
+    status = arm.get_arm_positions(timeout=1.0)
+    print(status.arm_state_name, status.yaw, status.not_commanded, ack.clamped)
+
+    arm.set_arm_angles(gripper=600)  # 其余四个沿用上次目标
+    arm.exit_arm_mode()              # SET_MODE(0)，BT 上同时释放底盘
+~~~
+
+五个角度都是 int16。省略的参数沿用 SDK 记住的上次目标；在还没有任何已知目标时，首次
+下发必须提供全部五个，否则抛 `ValueError`。`get_arm_positions()` 发送 GET_ARM_POSITIONS 并等待下一帧 ARM_STATUS；
+ARM_STATUS 只在 GET 时发送，没有周期推送，因此任何新到的 ARM_STATUS 都是本次应答。
+`wait_arm_status()` 与 `wait_gimbal_status()` 同形，缓存值在 `arm_status` 属性中。
+
+进入臂模式要求 owner=NONE、底盘停、云台 IDLE 且到位，否则固件回 NACK_BUSY（抛
+`BusyError`）。成功进入会重置固件和 SDK 的机械臂序号；已在臂模式时重复 `SET_MODE(4)`
+是幂等 no-op，不重置序号。BT 上的 `release()` / `exit_arm_mode()` 同时复位底盘和机械臂
+序号。
 
 两个客户端各自打开时都会立即发送一帧 HEARTBEAT，并默认每 100 ms 启动一次心跳线程。
 固件在收到某条链路的第一个心跳后才为该链路启动 500 ms 看门狗；从未连接过的链路不会
@@ -173,6 +206,7 @@ FusaiClient(
     on_status=None,
     on_gimbal_status=None,
     on_chassis_status=None,
+    on_arm_status=None,
     on_motor_status=None,
     on_custom_message=None,
     on_puzzle_detail=None,
@@ -197,10 +231,15 @@ FusaiClient(
 | set_target_stream(points) | SET_TARGET_STREAM | PI | Ack |
 | set_velocity(vx, vy, omega) | SET_VELOCITY | BT | AckMotion |
 | stop_chassis() | SET_VELOCITY(0,0,0) | BT | AckMotion |
+| set_arm_angles(yaw, joint1, joint2, joint3, gripper) | SET_ARM_ANGLES | BT | Ack |
+| get_arm_positions(timeout=None) | GET_ARM_POSITIONS | BT | ArmStatus |
 | set_mode(0) | SET_MODE | PI 或 BT | Ack |
 | set_mode(1) | SET_MODE | PI | Ack |
+| set_mode(4) | SET_MODE | BT | Ack |
 | release() | SET_MODE(0) | PI 或 BT | Ack |
 | track_gimbal() | SET_MODE(1) | PI | Ack |
+| enter_arm_mode() | SET_MODE(4) | BT | Ack |
+| exit_arm_mode() | SET_MODE(0) | PI 或 BT | Ack |
 | emergency_stop() | SET_MODE(3) | PI 或 BT | None，无 ACK |
 | heartbeat() | HEARTBEAT | PI 或 BT | None |
 | send_log(text) | CUSTOM_MESSAGE(LOG) | PI 或 BT | None，无 ACK |
@@ -222,6 +261,7 @@ pan/tilt 是有符号 int16，单位 0.01 度。底盘速度分量是 int16，�
 
 - `status`：本链路最新状态帧，即 `GimbalStatus` 或 `ChassisStatus`，没有则为 None
 - `gimbal_status` / `chassis_status`：分别取两种状态帧，没有则为 None
+- `arm_status`：最新的 `ArmStatus` 或 None（只有 GET 回复时才更新）
 - `motor_status`：最新的 MotorStatus 或 None（只有 BT 链路会收到）
 - `custom_message`：最新的非 PUZZLE_DETAIL 消息或 None
 - `puzzle_detail`：最新的 PUZZLE_DETAIL 响应或 None（只有 BT 链路会收到）
@@ -232,18 +272,20 @@ pan/tilt 是有符号 int16，单位 0.01 度。底盘速度分量是 int16，�
 - `wait_status(predicate=None, timeout)`：等待本链路的状态帧
 - `wait_gimbal_status(predicate=None, timeout)`
 - `wait_chassis_status(predicate=None, timeout)`
+- `wait_arm_status(predicate=None, timeout=5.0)`
 - `wait_motor_status(timeout=5.0)`
 - `wait_custom_message(timeout=5.0)`：等待调用之后收到的下一条非 PUZZLE 消息
 - `wait_puzzle_detail(timeout=1.0)`：等待调用之后收到的下一条 PUZZLE_DETAIL 响应
 
-LOG 回调和 `on_puzzle_detail` 在读取线程上执行；`on_puzzle_request` 在独立 worker
+`on_arm_status` 与 LOG 回调一样在读取线程上执行。LOG 回调和 `on_puzzle_detail`
+在读取线程上执行；`on_puzzle_request` 在独立 worker
 线程上执行，因此可以花时间生成迷宫，不会阻塞状态帧和命令处理。回调抛出的异常会被
 记录，不会向上传播。
 
 ## 序号规则与失败处理
 
-云台命令和底盘速度命令使用独立序号。命令使用下一个序号发送；只有收到被接受的 ACK 或
-ACK_MOTION 后 SDK 才推进计数器。忙和拒绝命令保留候选序号，与固件行为一致。
+云台命令、底盘速度命令和机械臂命令使用独立序号。命令使用下一个序号发送；只有收到被
+接受的 ACK 或 ACK_MOTION 后 SDK 才推进计数器。忙和拒绝命令保留候选序号，与固件行为一致。
 
 ACK 丢失是有歧义的：固件可能已经执行了命令。SDK 不会静默复用旧序号，以免把新的运动变成
 重复帧。命令超时后：
@@ -253,6 +295,8 @@ ACK 丢失是有歧义的：固件可能已经执行了命令。SDK 不会静默
   或路径；取消云台运动要用 `release()`。
 - 后续非零底盘运动抛出 `SequenceUnknownError`。用 `stop_chassis()` 恢复：它用新序号发送
   全零速度，不会被判定为重复帧；也可以用 `release()`。
+- 后续机械臂运动抛出 `SequenceUnknownError`。用 `exit_arm_mode()` 或 `release()` 恢复，
+  它们会清空固件机械臂序号基线；重新 `enter_arm_mode()` 只有在确实离开过臂模式时才重置。
 - 全零速度仍然允许发送，并推进到新序号。
 
 可选的 `resync_on_seq_lost` 行为是安全的，因为 `NACK_SEQ_LOST` 表示固件没有执行该命令；
@@ -261,7 +305,7 @@ SDK 采用固件期望的序号并有限重试（2 次）。如果应用想自�
 
 类型化异常：
 
-- `WrongLinkError`：在 PI 链路上发底盘命令，或反之
+- `WrongLinkError`：在 PI 链路上发底盘或机械臂命令，或在 BT 链路上发云台命令
 - `BusyError`：云台命令被底盘占用或运动状态阻塞
 - `SequenceLostError`：固件期望另一个序号
 - `SequenceUnknownError`：超时导致序号基线不确定
@@ -281,7 +325,7 @@ SDK 采用固件期望的序号并有限重试（2 次）。如果应用想自�
 
 ## 标定与估计
 
-协议 2.1 没有标定命令，也没有 STM32 Flash 持久化。Pi 负责观测、估计、验证和持久化；
+协议 2.2 没有标定命令，也没有 STM32 Flash 持久化。Pi 负责观测、估计、验证和持久化；
 STM32 负责实时执行器环路、限位和安全。
 
 SDK 只提供可复用的宿主侧组件：
@@ -325,6 +369,10 @@ if result.residual_rms < 0.5 and result.condition_number < 1e6:
   是 BT→PI 请求 + PI→BT 迷宫响应（见 §4.9.2）。
 - MOTOR_STATUS 的 `present_mask` 只有对应电机存在时才置位；当前固件为 0x0F，
   四轮都有编码器反馈。
+- SET_ARM_ANGLES（0x07）DATA 为 seq(u8) + 5×int16（yaw, joint1, joint2, joint3,
+  gripper），共 11 字节；GET_ARM_POSITIONS（0x08）DATA 为空。ARM_STATUS（0x89）DATA 为
+  arm_state(u8) + owner(u8) + 5×int16 + error_count(u16) + flags(u8)，共 15 字节，只在
+  GET 时发往 BT。
 - 云台限位在 STM32 的 app_config.h 中，不在本 SDK 里。不要在宿主代码里硬编码另一份
   构建的限位。
 
@@ -336,5 +384,5 @@ uv run python -m compileall -q src tests
 ~~~
 
 测试覆盖公开参考帧、转义与重同步、CRC 报警行为、消息布局、双链路命令隔离、序号恢复、
-类型化 NACK 处理、fire-and-forget 急停、状态/电机遥测回调、LOG/PUZZLE_DETAIL 编解码、
-40 点迷宫往返以及最小二乘辅助函数。
+类型化 NACK 处理、fire-and-forget 急停、状态/电机/机械臂遥测回调、LOG/PUZZLE_DETAIL
+编解码、40 点迷宫往返、机械臂省略参数与 GET 应答以及最小二乘辅助函数。

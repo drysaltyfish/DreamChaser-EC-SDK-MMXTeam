@@ -10,6 +10,7 @@ from fusai_sdk.client import FusaiClient
 from fusai_sdk.constants import (
     AckFlags,
     AckMotionFlags,
+    ArmState,
     Command,
     CustomMessageFlag,
     Link,
@@ -28,6 +29,7 @@ from fusai_sdk.exceptions import (
 )
 from fusai_sdk.framing import Frame, FrameDecoder, encode_frame
 from fusai_sdk.messages import (
+    ArmStatus,
     CustomMessage,
     PuzzleDetail,
     PuzzlePoint,
@@ -109,6 +111,27 @@ def make_seq_lost(command: int, expected: int) -> bytes:
 
 def make_motor_status(mask: int, rpm: tuple[int, int, int, int]) -> bytes:
     return encode_frame(Command.MOTOR_STATUS, struct.pack("<Bhhhh", mask, *rpm))
+
+
+def make_arm_status(
+    angles: tuple[int, int, int, int, int] = (0, 0, 0, 0, 0),
+    *,
+    arm_state: int = int(ArmState.ACTIVE),
+    owner: int = int(Owner.ARM),
+    error_count: int = 0,
+    flags: int = int(StatusFlags.BT_HEARTBEAT_OK),
+) -> bytes:
+    return encode_frame(
+        Command.ARM_STATUS,
+        struct.pack(
+            "<BBhhhhhHB",
+            arm_state,
+            owner,
+            *angles,
+            error_count,
+            flags,
+        ),
+    )
 
 
 def make_log_message(text: str) -> bytes:
@@ -679,3 +702,324 @@ def test_release_is_allowed_on_both_links() -> None:
         assert client.release().accepted
         assert transport.frames()[-1].data == bytes([int(Mode.RELEASE)])
         close_client(client)
+
+
+def test_enter_arm_mode_resets_sequence_only_on_first_entry() -> None:
+    transport = FakeTransport()
+    client = open_client(transport, link=Link.BT)
+    mode_payloads = []
+    arm_sequences = []
+
+    def server(data: bytes) -> None:
+        for frame in FrameDecoder().feed_bytes(data):
+            if frame.cmd == Command.SET_MODE:
+                mode_payloads.append(frame.data)
+                transport.feed(make_ack(Command.SET_MODE, 0))
+            elif frame.cmd == Command.SET_ARM_ANGLES:
+                seq = struct.unpack("<B", frame.data[:1])[0]
+                arm_sequences.append(seq)
+                transport.feed(make_ack(Command.SET_ARM_ANGLES, seq))
+
+    transport.on_write = server
+    assert client.enter_arm_mode().accepted
+    assert client.set_arm_angles(1, 2, 3, 4, 5).accepted
+    assert client.enter_arm_mode().accepted
+    assert client.set_arm_angles(6, 7, 8, 9, 10).accepted
+    assert client.exit_arm_mode().accepted
+    assert client.set_arm_angles(11, 12, 13, 14, 15).accepted
+
+    assert mode_payloads == [
+        bytes([int(Mode.ARM)]),
+        bytes([int(Mode.ARM)]),
+        bytes([int(Mode.RELEASE)]),
+    ]
+    assert arm_sequences == [0, 1, 0]
+    close_client(client)
+
+
+def test_arm_commands_are_rejected_on_the_pi_link() -> None:
+    transport = FakeTransport()
+    client = open_client(transport, link=Link.PI)
+
+    with pytest.raises(WrongLinkError):
+        client.set_arm_angles(1, 2, 3, 4, 5)
+    with pytest.raises(WrongLinkError):
+        client.get_arm_positions()
+    with pytest.raises(WrongLinkError):
+        client.enter_arm_mode()
+    assert transport.frames() == []
+    close_client(client)
+
+
+def test_set_arm_angles_uses_last_target_and_reports_clamped() -> None:
+    transport = FakeTransport()
+    client = open_client(transport, link=Link.BT)
+    payloads = []
+
+    def server(data: bytes) -> None:
+        for frame in FrameDecoder().feed_bytes(data):
+            if frame.cmd != Command.SET_ARM_ANGLES:
+                continue
+            payloads.append(frame.data)
+            seq = struct.unpack("<B", frame.data[:1])[0]
+            flags = int(AckFlags.ACCEPTED)
+            if len(payloads) == 2:
+                flags |= int(AckFlags.CLAMPED)
+            transport.feed(make_ack(Command.SET_ARM_ANGLES, seq, flags))
+
+    transport.on_write = server
+    assert not client.set_arm_angles(10, 20, 30, 40, 50).clamped
+    assert client.set_arm_angles(gripper=60).clamped
+    assert client.set_arm_angles().accepted
+
+    assert struct.unpack("<Bhhhhh", payloads[0]) == (0, 10, 20, 30, 40, 50)
+    assert struct.unpack("<Bhhhhh", payloads[1]) == (1, 10, 20, 30, 40, 60)
+    assert struct.unpack("<Bhhhhh", payloads[2]) == (2, 10, 20, 30, 40, 60)
+    close_client(client)
+
+
+def test_set_arm_angles_requires_all_five_without_history() -> None:
+    transport = FakeTransport()
+    client = open_client(transport, link=Link.BT)
+
+    with pytest.raises(ValueError, match="all five arm angles"):
+        client.set_arm_angles(gripper=10)
+    with pytest.raises(ValueError, match="all five arm angles"):
+        client.set_arm_angles()
+    assert transport.frames() == []
+    close_client(client)
+
+
+def test_set_arm_angles_rejects_non_int16_before_write() -> None:
+    transport = FakeTransport()
+    client = open_client(transport, link=Link.BT)
+
+    with pytest.raises(ValueError):
+        client.set_arm_angles(0, 0, 0, 0, 0x8000)
+    assert transport.frames() == []
+    close_client(client)
+
+
+def test_get_arm_positions_returns_the_next_status_frame() -> None:
+    transport = FakeTransport()
+    client = open_client(transport, link=Link.BT)
+
+    transport.feed(make_arm_status((1, 2, 3, 4, 5)))
+    stale = client.wait_arm_status(timeout=1.0)
+    assert stale.yaw == 1
+
+    def server(data: bytes) -> None:
+        for frame in FrameDecoder().feed_bytes(data):
+            if frame.cmd == Command.GET_ARM_POSITIONS:
+                transport.feed(make_arm_status((9, 8, 7, 6, 5)))
+
+    transport.on_write = server
+    status = client.get_arm_positions(timeout=1.0)
+    assert status.yaw == 9
+    assert status.joint1 == 8
+    assert status.joint2 == 7
+    assert status.joint3 == 6
+    assert status.gripper == 5
+    assert client.arm_status is status
+
+    frames = transport.frames()
+    assert frames[-1].cmd == Command.GET_ARM_POSITIONS
+    assert frames[-1].data == b""
+    close_client(client)
+
+
+def test_get_arm_positions_timeout_reports_command_and_sequence() -> None:
+    transport = FakeTransport()
+    client = open_client(
+        transport, link=Link.BT, command_timeout=0.05, retries=0
+    )
+
+    with pytest.raises(CommandTimeout) as info:
+        client.get_arm_positions()
+    assert info.value.command == int(Command.GET_ARM_POSITIONS)
+    assert info.value.seq == 0
+    assert info.value.attempts == 1
+    close_client(client)
+
+
+def test_arm_status_notifies_waiter_callback_and_remembered_target() -> None:
+    transport = FakeTransport()
+    statuses = []
+    client = FusaiClient(
+        transport=transport,
+        link=Link.BT,
+        auto_heartbeat=False,
+        on_arm_status=statuses.append,
+    )
+    client.open()
+    transport.writes.clear()
+
+    transport.feed(make_arm_status((11, 22, 33, 44, 55)))
+    status = client.wait_arm_status(timeout=1.0)
+    assert isinstance(status, ArmStatus)
+    assert status.arm_state_name == "ACTIVE"
+    assert status.owner_name == "ARM"
+    assert status.heartbeat_ok
+    assert not status.not_commanded
+    assert client.arm_status is status
+
+    deadline = time.monotonic() + 1.0
+    while not statuses and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert statuses and statuses[-1] is status
+
+    payloads = []
+
+    def server(data: bytes) -> None:
+        for frame in FrameDecoder().feed_bytes(data):
+            if frame.cmd == Command.SET_ARM_ANGLES:
+                payloads.append(frame.data)
+                seq = struct.unpack("<B", frame.data[:1])[0]
+                transport.feed(make_ack(Command.SET_ARM_ANGLES, seq))
+
+    transport.on_write = server
+    client.set_arm_angles(gripper=66)
+    assert struct.unpack("<Bhhhhh", payloads[0]) == (0, 11, 22, 33, 44, 66)
+    close_client(client)
+
+
+def test_not_commanded_arm_status_is_not_remembered_as_target() -> None:
+    transport = FakeTransport()
+    client = open_client(transport, link=Link.BT)
+
+    transport.feed(
+        make_arm_status(
+            (0, 0, 0, 0, 0),
+            flags=int(StatusFlags.BT_HEARTBEAT_OK | StatusFlags.ARM_NOT_COMMANDED),
+        )
+    )
+    status = client.wait_arm_status(timeout=1.0)
+    assert status.not_commanded
+
+    # The firmware's reset zeros say nothing about where the arm is, so a
+    # partial command must not reuse them as the other four targets.
+    transport.writes.clear()
+    with pytest.raises(ValueError):
+        client.set_arm_angles(gripper=10)
+    assert transport.writes == []
+
+    payloads = []
+
+    def server(data: bytes) -> None:
+        for frame in FrameDecoder().feed_bytes(data):
+            if frame.cmd == Command.SET_ARM_ANGLES:
+                payloads.append(frame.data)
+                seq = struct.unpack("<B", frame.data[:1])[0]
+                transport.feed(make_ack(Command.SET_ARM_ANGLES, seq))
+
+    transport.on_write = server
+    client.set_arm_angles(1, 2, 3, 4, 5)
+    assert struct.unpack("<Bhhhhh", payloads[0]) == (0, 1, 2, 3, 4, 5)
+    close_client(client)
+
+
+def test_arm_busy_keeps_candidate_sequence() -> None:
+    transport = FakeTransport()
+    client = open_client(transport, link=Link.BT)
+    sequences = []
+
+    def server(data: bytes) -> None:
+        for frame in FrameDecoder().feed_bytes(data):
+            if frame.cmd != Command.SET_ARM_ANGLES:
+                continue
+            seq = struct.unpack("<B", frame.data[:1])[0]
+            sequences.append(seq)
+            if len(sequences) == 1:
+                transport.feed(make_busy(Command.SET_ARM_ANGLES, seq, int(Owner.ARM)))
+            else:
+                transport.feed(make_ack(Command.SET_ARM_ANGLES, seq))
+
+    transport.on_write = server
+    with pytest.raises(BusyError) as info:
+        client.set_arm_angles(1, 2, 3, 4, 5)
+    assert info.value.owner == int(Owner.ARM)
+    assert client.set_arm_angles(1, 2, 3, 4, 5).accepted
+    assert sequences == [0, 0]
+    close_client(client)
+
+
+def test_arm_timeout_blocks_until_exit_arm_mode() -> None:
+    transport = FakeTransport()
+    client = open_client(
+        transport, link=Link.BT, command_timeout=0.05, retries=0
+    )
+    arm_sequences = []
+    respond_arm = [False]
+
+    def server(data: bytes) -> None:
+        for frame in FrameDecoder().feed_bytes(data):
+            if frame.cmd == Command.SET_MODE:
+                transport.feed(make_ack(Command.SET_MODE, 0))
+            elif frame.cmd == Command.SET_ARM_ANGLES:
+                seq = struct.unpack("<B", frame.data[:1])[0]
+                arm_sequences.append(seq)
+                if respond_arm[0]:
+                    transport.feed(make_ack(Command.SET_ARM_ANGLES, seq))
+
+    transport.on_write = server
+    with pytest.raises(CommandTimeout) as info:
+        client.set_arm_angles(1, 2, 3, 4, 5)
+    assert info.value.command == int(Command.SET_ARM_ANGLES)
+    with pytest.raises(SequenceUnknownError):
+        client.set_arm_angles(1, 2, 3, 4, 5)
+
+    respond_arm[0] = True
+    client.exit_arm_mode()
+    assert client.set_arm_angles(6, 7, 8, 9, 10).accepted
+    assert arm_sequences == [0, 0]
+    close_client(client)
+
+
+def test_release_on_bt_resets_chassis_and_arm_sequences() -> None:
+    transport = FakeTransport()
+    client = open_client(transport, link=Link.BT)
+    velocity_sequences = []
+    arm_sequences = []
+
+    def server(data: bytes) -> None:
+        for frame in FrameDecoder().feed_bytes(data):
+            if frame.cmd == Command.SET_MODE:
+                transport.feed(make_ack(Command.SET_MODE, 0))
+            elif frame.cmd == Command.SET_VELOCITY:
+                seq = struct.unpack("<B", frame.data[:1])[0]
+                velocity_sequences.append(seq)
+                transport.feed(
+                    make_ack_motion(
+                        seq,
+                        0,
+                        int(AckMotionFlags.ACCEPTED | AckMotionFlags.STOPPED),
+                    )
+                )
+            elif frame.cmd == Command.SET_ARM_ANGLES:
+                seq = struct.unpack("<B", frame.data[:1])[0]
+                arm_sequences.append(seq)
+                transport.feed(make_ack(Command.SET_ARM_ANGLES, seq))
+
+    transport.on_write = server
+    client.enter_arm_mode()
+    client.set_arm_angles(1, 1, 1, 1, 1)
+    client.set_velocity(100, 0, 0)
+    client.release()
+    client.set_velocity(0, 0, 0)
+    client.set_arm_angles(2, 2, 2, 2, 2)
+
+    assert velocity_sequences == [0, 0]
+    assert arm_sequences == [0, 0]
+    close_client(client)
+
+
+def test_emergency_stop_blocks_arm_until_release() -> None:
+    transport = FakeTransport()
+    client = open_client(transport, link=Link.BT)
+
+    client.emergency_stop()
+    with pytest.raises(SequenceUnknownError):
+        client.set_arm_angles(1, 2, 3, 4, 5)
+    assert transport.frames()[-1].cmd == Command.SET_MODE
+    assert transport.frames()[-1].data == bytes([int(Mode.EMERGENCY_STOP)])
+    close_client(client)

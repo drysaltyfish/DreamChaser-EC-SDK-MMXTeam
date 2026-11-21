@@ -1,4 +1,4 @@
-"""Fusai STM32 protocol v2.1 host SDK."""
+"""Fusai STM32 protocol v2.2 host SDK."""
 
 from __future__ import annotations
 
@@ -27,8 +27,10 @@ from .constants import (
     PROTOCOL_VERSION_MAJOR,
     PROTOCOL_VERSION_MINOR,
     PROTOCOL_VERSION_STRING,
+    ARM_JOINT_COUNT,
     AckFlags,
     AckMotionFlags,
+    ArmState,
     Command,
     CoordType,
     CustomMessageFlag,
@@ -72,6 +74,7 @@ from .framing import Frame, FrameDecoder, encode_frame
 from .messages import (
     Ack,
     AckMotion,
+    ArmStatus,
     ChassisStatus,
     CustomMessage,
     ErrorEvent,
@@ -85,6 +88,7 @@ from .messages import (
     Ready,
     decode_ack,
     decode_ack_motion,
+    decode_arm_status,
     decode_chassis_status,
     decode_custom_message,
     decode_error,
@@ -95,8 +99,10 @@ from .messages import (
     decode_puzzle_detail,
     decode_ready,
     encode_custom_message,
+    encode_get_arm_positions,
     encode_heartbeat,
     encode_puzzle_detail,
+    encode_set_arm_angles,
     encode_set_delta,
     encode_set_mode,
     encode_set_target,
@@ -106,15 +112,18 @@ from .messages import (
 )
 from .transport import SerialTransport, Transport
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 __all__ = [
+    "ARM_JOINT_COUNT",
     "Ack",
     "AckFlags",
     "BleDevice",
     "BleTransport",
     "AckMotion",
     "AckMotionFlags",
+    "ArmState",
+    "ArmStatus",
     "BusyError",
     "CalibrationError",
     "CalibrationSample",
@@ -184,6 +193,7 @@ __all__ = [
     "cross_waypoints",
     "decode_ack",
     "decode_ack_motion",
+    "decode_arm_status",
     "decode_chassis_status",
     "decode_custom_message",
     "decode_error",
@@ -195,8 +205,10 @@ __all__ = [
     "decode_ready",
     "encode_custom_message",
     "encode_frame",
+    "encode_get_arm_positions",
     "encode_heartbeat",
     "encode_puzzle_detail",
+    "encode_set_arm_angles",
     "encode_set_delta",
     "encode_set_mode",
     "encode_set_target",

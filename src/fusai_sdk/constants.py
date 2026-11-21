@@ -1,13 +1,15 @@
-"""Constants and enums for the Fusai v2.1 two-link serial protocol.
+"""Constants and enums for the Fusai v2.2 two-link serial protocol.
 
 All values in this module are wire-level values.  They are deliberately kept
 free of any hardware or OS dependency so the codec can be tested on a host.
 
 Version 2.0 split the old single link into two physical endpoints; 2.1 raises
-the frame limit so CUSTOM_MESSAGE can carry a complete maze description:
+the frame limit so CUSTOM_MESSAGE can carry a complete maze description; 2.2
+adds the five-servo arm, which is owned by the Bluetooth link:
 
 * Link.PI (Raspberry Pi) carries gimbal commands and link heartbeat.
-* Link.BT (HC-05 Bluetooth SPP) carries chassis commands and link heartbeat.
+* Link.BT (HC-05 Bluetooth SPP) carries chassis and arm commands plus link
+  heartbeat.
 
 Both endpoints share the frame format, CRC, owner arbiter and emergency stop.
 """
@@ -17,9 +19,9 @@ from __future__ import annotations
 from enum import IntEnum, IntFlag
 
 PROTOCOL_VERSION_MAJOR = 2
-PROTOCOL_VERSION_MINOR = 1
+PROTOCOL_VERSION_MINOR = 2
 PROTOCOL_VERSION = (PROTOCOL_VERSION_MAJOR, PROTOCOL_VERSION_MINOR)
-PROTOCOL_VERSION_STRING = "2.1"
+PROTOCOL_VERSION_STRING = "2.2"
 
 DEFAULT_BAUDRATE = 115200
 
@@ -35,6 +37,7 @@ MAX_WIRE_LEN = 493
 MAX_DELTA = 80
 MAX_STREAM_POINTS = 10
 MOTOR_COUNT = 4
+ARM_JOINT_COUNT = 5
 
 COORD_TYPE_GIMBAL_ANGLE = 2
 
@@ -73,6 +76,8 @@ class Command(IntEnum):
     SET_MODE = 0x04
     SET_TARGET_STREAM = 0x05
     CUSTOM_MESSAGE = 0x06
+    SET_ARM_ANGLES = 0x07
+    GET_ARM_POSITIONS = 0x08
     HEARTBEAT = 0x10
     RESERVED_CALIBRATE = 0x11
     READY = 0x80
@@ -84,14 +89,16 @@ class Command(IntEnum):
     ERROR = 0x86
     MOTOR_STATUS = 0x87
     CHASSIS_STATUS = 0x88
+    ARM_STATUS = 0x89
 
 
 class Mode(IntEnum):
-    """SET_MODE payload values accepted by protocol v2.1."""
+    """SET_MODE payload values accepted by protocol v2.2."""
 
     RELEASE = 0
     TRACK_GIMBAL = 1
     EMERGENCY_STOP = 3
+    ARM = 4
 
 
 class Owner(IntEnum):
@@ -101,11 +108,20 @@ class Owner(IntEnum):
     GIMBAL = 1
     CHASSIS = 2
     ESTOP_FAULT = 3
+    ARM = 4
 
 
 class GimbalState(IntEnum):
     IDLE = 0
     TRACKING = 1
+    RESERVED = 2
+    ERROR = 3
+    ESTOP = 4
+
+
+class ArmState(IntEnum):
+    IDLE = 0
+    ACTIVE = 1
     RESERVED = 2
     ERROR = 3
     ESTOP = 4
@@ -145,7 +161,7 @@ class AckMotionFlags(IntFlag):
 
 
 class StatusFlags(IntFlag):
-    """Flags shared by GIMBAL_STATUS and CHASSIS_STATUS."""
+    """Flags shared by GIMBAL_STATUS, CHASSIS_STATUS and ARM_STATUS."""
 
     RESERVED_0 = 0x01
     EMERGENCY = 0x02
@@ -154,9 +170,11 @@ class StatusFlags(IntFlag):
     BT_HEARTBEAT_OK = 0x10
     PI_LINK_LOST = 0x20
     BT_LINK_LOST = 0x40
+    ARM_NOT_COMMANDED = 0x80
 
 
 class ReadyFlags(IntFlag):
     HAS_GIMBAL = 0x01
     HAS_CHASSIS = 0x02
     HAS_MOTOR_TELEMETRY = 0x04
+    HAS_ARM = 0x08

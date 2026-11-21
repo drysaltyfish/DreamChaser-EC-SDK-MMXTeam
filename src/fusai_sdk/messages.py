@@ -6,7 +6,9 @@ implementation.
 
 Protocol 2.1 has two status frames: GIMBAL_STATUS is sent on the Raspberry Pi
 link and CHASSIS_STATUS on the Bluetooth link.  Both carry the health flags of
-both links, so either client can observe the other endpoint.
+both links, so either client can observe the other endpoint.  Protocol 2.2
+adds ARM_STATUS on the Bluetooth link; unlike the other status frames it is
+sent only in response to GET_ARM_POSITIONS, never periodically.
 """
 
 from __future__ import annotations
@@ -18,6 +20,8 @@ from typing import Any, Sequence, Tuple, Union
 from .constants import (
     AckFlags,
     AckMotionFlags,
+    ARM_JOINT_COUNT,
+    ArmState,
     Command,
     CoordType,
     CustomMessageFlag,
@@ -106,10 +110,10 @@ class ErrorEvent:
 
 
 class _StatusMixin:
-    """Properties shared by GIMBAL_STATUS and CHASSIS_STATUS.
+    """Properties shared by GIMBAL_STATUS, CHASSIS_STATUS and ARM_STATUS.
 
     Fields are declared by the frozen dataclasses below; this mixin only adds
-    flag and enum-name helpers so both status objects behave consistently.
+    flag and enum-name helpers so every status object behaves consistently.
     """
 
     owner: int
@@ -198,6 +202,43 @@ class ChassisStatus(_StatusMixin):
         return self.motion_state == int(MotionState.MOVING)
 
 
+@dataclass(frozen=True)
+class ArmStatus(_StatusMixin):
+    """ARM_STATUS (0x89), sent only on the Bluetooth link on GET.
+
+    There is no periodic arm telemetry: one ARM_STATUS answers one
+    GET_ARM_POSITIONS.  ``not_commanded`` is set until the first
+    SET_ARM_ANGLES is accepted after power-on, so the reported angles are the
+    model's reset value rather than a reached position.
+    """
+
+    arm_state: int
+    owner: int
+    yaw: int
+    joint1: int
+    joint2: int
+    joint3: int
+    gripper: int
+    error_count: int
+    flags: int
+
+    @property
+    def heartbeat_ok(self) -> bool:
+        return self.bt_heartbeat_ok
+
+    @property
+    def link_lost(self) -> bool:
+        return self.bt_link_lost
+
+    @property
+    def arm_state_name(self) -> str:
+        return _enum_label(ArmState, self.arm_state)
+
+    @property
+    def not_commanded(self) -> bool:
+        return bool(self.flags & StatusFlags.ARM_NOT_COMMANDED)
+
+
 LinkStatus = Union[GimbalStatus, ChassisStatus]
 
 
@@ -222,6 +263,10 @@ class Ready:
     @property
     def has_motor_telemetry(self) -> bool:
         return bool(self.flags & ReadyFlags.HAS_MOTOR_TELEMETRY)
+
+    @property
+    def has_arm(self) -> bool:
+        return bool(self.flags & ReadyFlags.HAS_ARM)
 
 
 @dataclass(frozen=True)
@@ -300,6 +345,7 @@ Inbound = Union[
     ErrorEvent,
     GimbalStatus,
     ChassisStatus,
+    ArmStatus,
     Ready,
     MotorStatus,
     CustomMessage,
@@ -359,8 +405,13 @@ def encode_set_velocity(seq: int, vx: int, vy: int, omega: int) -> bytes:
 
 def encode_set_mode(mode: int) -> bytes:
     value = int(mode)
-    if value not in (int(Mode.RELEASE), int(Mode.TRACK_GIMBAL), int(Mode.EMERGENCY_STOP)):
-        raise ValueError("mode must be 0, 1, or 3 in protocol v2.1")
+    if value not in (
+        int(Mode.RELEASE),
+        int(Mode.TRACK_GIMBAL),
+        int(Mode.EMERGENCY_STOP),
+        int(Mode.ARM),
+    ):
+        raise ValueError("mode must be 0, 1, 3, or 4 in protocol v2.2")
     return struct.pack("<B", value)
 
 
@@ -384,6 +435,33 @@ def encode_set_target_stream(seq: int, points: Sequence[Tuple[int, int]]) -> byt
     if len(data) > MAX_DATA_LEN:
         raise ValueError("stream payload is too long")
     return bytes(data)
+
+
+def encode_set_arm_angles(
+    seq: int,
+    yaw: int,
+    joint1: int,
+    joint2: int,
+    joint3: int,
+    gripper: int,
+) -> bytes:
+    """Encode SET_ARM_ANGLES DATA: seq plus five little-endian int16 angles."""
+
+    values = (yaw, joint1, joint2, joint3, gripper)
+    return struct.pack(
+        "<Bhhhhh",
+        _u8(seq, "seq"),
+        *(
+            _i16(value, name)
+            for value, name in zip(values, ("yaw", "joint1", "joint2", "joint3", "gripper"))
+        ),
+    )
+
+
+def encode_get_arm_positions() -> bytes:
+    """GET_ARM_POSITIONS has an empty DATA field."""
+
+    return b""
 
 
 def encode_heartbeat() -> bytes:
@@ -506,6 +584,32 @@ def decode_chassis_status(data: bytes) -> ChassisStatus:
     )
 
 
+def decode_arm_status(data: bytes) -> ArmStatus:
+    _require_len(data, 1 + 1 + 2 * ARM_JOINT_COUNT + 2 + 1, "ARM_STATUS")
+    (
+        arm_state,
+        owner,
+        yaw,
+        joint1,
+        joint2,
+        joint3,
+        gripper,
+        error_count,
+        flags,
+    ) = struct.unpack("<BBhhhhhHB", data)
+    return ArmStatus(
+        arm_state=arm_state,
+        owner=owner,
+        yaw=yaw,
+        joint1=joint1,
+        joint2=joint2,
+        joint3=joint3,
+        gripper=gripper,
+        error_count=error_count,
+        flags=flags,
+    )
+
+
 def decode_ready(data: bytes) -> Ready:
     _require_len(data, 3, "READY")
     major, minor, flags = struct.unpack("<BBB", data)
@@ -594,6 +698,8 @@ def parse_inbound(frame: Frame) -> Inbound:
         return decode_gimbal_status(frame.data)
     if command == int(Command.CHASSIS_STATUS):
         return decode_chassis_status(frame.data)
+    if command == int(Command.ARM_STATUS):
+        return decode_arm_status(frame.data)
     if command == int(Command.READY):
         return decode_ready(frame.data)
     if command == int(Command.MOTOR_STATUS):
