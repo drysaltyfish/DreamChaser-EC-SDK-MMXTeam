@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "fusai-sdk"
-version = "0.7.0"
+version = "0.8.0"
 description = "Host-side Python SDK for the Fusai STM32 dual-link motion protocol v2.2"
 readme = "README.md"
 requires-python = ">=3.9"

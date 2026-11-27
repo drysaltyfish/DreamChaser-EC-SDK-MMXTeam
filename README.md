@@ -119,7 +119,10 @@ HEARTBEAT 会让固件补发一次 READY。若仍然超时，协议本身没有�
 原样转发到另一条链路。flag 定义在 `CustomMessageFlag`：
 
 - `LOG`（0x01）：UTF-8 文本，两个方向都允许；
-- `PUZZLE_DETAIL`（0x02）：BT 发空 body 作为请求，PI 发迷宫 body 作为响应。
+- `PUZZLE_DETAIL`（0x02）：BT 发空 body 作为请求，PI 发迷宫 body 作为响应；
+- `LINE_TRACK`（0x03）：BT → PI，body 固定 1 字节动作——`0x01` 开始循迹、
+  `0x02` 急停循迹。PI 应把急停锁存到下一次 `START`，丢失的停止命令不能变成
+  静默继续运动。
 
 LOG 用 `send_log(text)` 发送，接收端用 `on_custom_message` 或
 `wait_custom_message()`：
@@ -179,6 +182,31 @@ with FusaiClient(
 `CustomMessage.data` 是 body 原始字节；`.text` 按 UTF-8 解码，非法字节显示为
 U+FFFD，不会让读线程抛异常。消息没有序号、ACK 和重传，目标链路发送队列满时丢弃。
 
+循迹控制走同一套 `CUSTOM_MESSAGE` 中继。BT 侧发送，PI 侧用 `on_line_track`
+接收类型化的动作：
+
+~~~python
+from fusai_sdk import FusaiClient, LineTrackAction, Link
+
+# 树莓派：收到 START / EMERGENCY_STOP 后交给循迹控制循环
+with FusaiClient(
+    "/dev/ttyAMA0",
+    link=Link.PI,
+    on_line_track=lambda action: follower.request(action),
+) as pi:
+    print("ready:", pi.wait_ready(timeout=5.0).version)
+
+# 蓝牙/手机：开始与急停（fire-and-forget，没有 ACK）
+with FusaiClient(
+    transport=BleTransport("F0:72:D1:80:FB:EB"),
+    link=Link.BT,
+) as phone:
+    phone.start_line_tracking()           # LINE_TRACK(START)
+    phone.emergency_stop_line_tracking()  # LINE_TRACK(EMERGENCY_STOP)
+~~~
+
+`on_line_track` 在读取线程上执行，应尽快返回；耗时工作交给自己的线程或队列。
+
 ## 示例
 
 ~~~bash
@@ -211,6 +239,7 @@ FusaiClient(
     on_custom_message=None,
     on_puzzle_detail=None,
     on_puzzle_request=None,
+    on_line_track=None,
     on_ready=None,
     on_error=None,
 )
@@ -245,6 +274,9 @@ FusaiClient(
 | send_log(text) | CUSTOM_MESSAGE(LOG) | PI 或 BT | None，无 ACK |
 | send_custom_message(flag, body) | CUSTOM_MESSAGE | PI 或 BT | None，无 ACK |
 | request_puzzle_detail() | CUSTOM_MESSAGE(PUZZLE_DETAIL) | BT | None，无 ACK |
+| start_line_tracking() | CUSTOM_MESSAGE(LINE_TRACK START) | BT | None，无 ACK |
+| emergency_stop_line_tracking() | CUSTOM_MESSAGE(LINE_TRACK ESTOP) | BT | None，无 ACK |
+| send_line_track(action) | CUSTOM_MESSAGE(LINE_TRACK) | BT | None，无 ACK |
 
 `emergency_stop()` 绕过命令锁，因此不会排在正在等待回复的命令后面。它会让挂起命令抛出
 `EmergencyStop`，并把本客户端记录的两个序号基线都标记为未知；在之后调用 `release()`
@@ -263,7 +295,7 @@ pan/tilt 是有符号 int16，单位 0.01 度。底盘速度分量是 int16，�
 - `gimbal_status` / `chassis_status`：分别取两种状态帧，没有则为 None
 - `arm_status`：最新的 `ArmStatus` 或 None（只有 GET 回复时才更新）
 - `motor_status`：最新的 MotorStatus 或 None（只有 BT 链路会收到）
-- `custom_message`：最新的非 PUZZLE_DETAIL 消息或 None
+- `custom_message`：最新的非 PUZZLE_DETAIL / LINE_TRACK 消息或 None
 - `puzzle_detail`：最新的 PUZZLE_DETAIL 响应或 None（只有 BT 链路会收到）
 - `ready`：最新的 Ready 或 None
 - `link_error`：传输错误（如果有）
@@ -277,8 +309,8 @@ pan/tilt 是有符号 int16，单位 0.01 度。底盘速度分量是 int16，�
 - `wait_custom_message(timeout=5.0)`：等待调用之后收到的下一条非 PUZZLE 消息
 - `wait_puzzle_detail(timeout=1.0)`：等待调用之后收到的下一条 PUZZLE_DETAIL 响应
 
-`on_arm_status` 与 LOG 回调一样在读取线程上执行。LOG 回调和 `on_puzzle_detail`
-在读取线程上执行；`on_puzzle_request` 在独立 worker
+`on_arm_status` 与 LOG 回调一样在读取线程上执行。LOG、`on_puzzle_detail` 和
+`on_line_track` 也在读取线程上执行；`on_puzzle_request` 在独立 worker
 线程上执行，因此可以花时间生成迷宫，不会阻塞状态帧和命令处理。回调抛出的异常会被
 记录，不会向上传播。
 
@@ -366,7 +398,8 @@ if result.residual_rms < 0.5 and result.condition_number < 1e6:
   以及 PI_LINK_LOST / BT_LINK_LOST。
 - CUSTOM_MESSAGE（0x06）任一条链路发送，固件原样转发到另一条链路；DATA 为
   [flag][body]，body 最多 240 字节，没有 ACK。LOG 是 UTF-8 文本，PUZZLE_DETAIL
-  是 BT→PI 请求 + PI→BT 迷宫响应（见 §4.9.2）。
+  是 BT→PI 请求 + PI→BT 迷宫响应（见 §4.9.2），LINE_TRACK 是 BT→PI 的
+  1 字节循迹动作（START / EMERGENCY_STOP）。
 - MOTOR_STATUS 的 `present_mask` 只有对应电机存在时才置位；当前固件为 0x0F，
   四轮都有编码器反馈。
 - SET_ARM_ANGLES（0x07）DATA 为 seq(u8) + 5×int16（yaw, joint1, joint2, joint3,
@@ -384,5 +417,5 @@ uv run python -m compileall -q src tests
 ~~~
 
 测试覆盖公开参考帧、转义与重同步、CRC 报警行为、消息布局、双链路命令隔离、序号恢复、
-类型化 NACK 处理、fire-and-forget 急停、状态/电机/机械臂遥测回调、LOG/PUZZLE_DETAIL
-编解码、40 点迷宫往返、机械臂省略参数与 GET 应答以及最小二乘辅助函数。
+类型化 NACK 处理、fire-and-forget 急停、状态/电机/机械臂遥测回调、LOG/PUZZLE_DETAIL/
+LINE_TRACK 编解码、40 点迷宫往返、机械臂省略参数与 GET 应答以及最小二乘辅助函数。

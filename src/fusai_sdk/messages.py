@@ -26,6 +26,7 @@ from .constants import (
     CoordType,
     CustomMessageFlag,
     GimbalState,
+    LineTrackAction,
     MAX_CUSTOM_MESSAGE_LEN,
     MAX_DATA_LEN,
     MAX_STREAM_POINTS,
@@ -493,6 +494,38 @@ def encode_custom_message(
             % (len(payload), MAX_CUSTOM_MESSAGE_LEN)
         )
     return bytes((flag_value,)) + payload
+
+
+def encode_line_track(action: Union[int, LineTrackAction]) -> bytes:
+    """Encode a LINE_TRACK body: exactly one action byte.
+
+    START (0x01) begins line following on the PI and also clears a previous
+    line-following emergency stop.  EMERGENCY_STOP (0x02) stops immediately.
+    """
+
+    try:
+        value = int(action)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("action must be LineTrackAction.START or EMERGENCY_STOP") from exc
+    if value not in (int(LineTrackAction.START), int(LineTrackAction.EMERGENCY_STOP)):
+        raise ValueError(
+            "action must be LINE_TRACK START (1) or EMERGENCY_STOP (2)"
+        )
+    return bytes((value,))
+
+
+def decode_line_track(body: bytes) -> LineTrackAction:
+    """Decode a LINE_TRACK body into its action."""
+
+    payload = bytes(body)
+    if len(payload) != 1:
+        raise ProtocolError(
+            "LINE_TRACK body must be 1 byte, got %d" % len(payload)
+        )
+    try:
+        return LineTrackAction(payload[0])
+    except ValueError as exc:
+        raise ProtocolError("unknown LINE_TRACK action 0x%02X" % payload[0]) from exc
 
 
 def _pack_point(point: PuzzlePoint) -> bytes:

@@ -12,6 +12,7 @@ from fusai_sdk.constants import (
     Command,
     CoordType,
     CustomMessageFlag,
+    LineTrackAction,
     MAX_CUSTOM_MESSAGE_LEN,
     Mode,
     PUZZLE_HEIGHT,
@@ -44,6 +45,7 @@ from fusai_sdk.messages import (
     decode_custom_message,
     decode_error,
     decode_gimbal_status,
+    decode_line_track,
     decode_motor_status,
     decode_nack_busy,
     decode_nack_seq_lost,
@@ -52,6 +54,7 @@ from fusai_sdk.messages import (
     encode_custom_message,
     encode_get_arm_positions,
     encode_heartbeat,
+    encode_line_track,
     encode_puzzle_detail,
     encode_set_arm_angles,
     encode_set_delta,
@@ -165,6 +168,33 @@ def test_custom_message_invalid_utf8_is_replaced() -> None:
     assert message.flag == int(CustomMessageFlag.LOG)
     assert message.data == b"\xffhello"
     assert message.text == "\ufffdhello"
+
+
+def test_line_track_round_trip() -> None:
+    assert int(CustomMessageFlag.LINE_TRACK) == 0x03
+    for action in (LineTrackAction.START, LineTrackAction.EMERGENCY_STOP):
+        body = encode_line_track(action)
+        assert body == bytes((int(action),))
+        assert decode_line_track(body) is action
+    assert encode_line_track(1) == b"\x01"
+    assert encode_line_track(2) == b"\x02"
+
+
+def test_line_track_rejects_unknown_actions_and_bad_payloads() -> None:
+    with pytest.raises(ValueError):
+        encode_line_track(0)
+    with pytest.raises(ValueError):
+        encode_line_track(3)
+    with pytest.raises(ValueError):
+        encode_line_track("start")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        encode_line_track(None)  # type: ignore[arg-type]
+    with pytest.raises(ProtocolError):
+        decode_line_track(b"")
+    with pytest.raises(ProtocolError):
+        decode_line_track(b"\x01\x02")
+    with pytest.raises(ProtocolError):
+        decode_line_track(b"\x7f")
 
 
 def _sample_puzzle(count: int) -> PuzzleDetail:

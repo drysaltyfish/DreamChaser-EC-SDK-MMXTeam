@@ -52,6 +52,19 @@ class CustomMessageFlag(IntEnum):
 
     LOG = 0x01
     PUZZLE_DETAIL = 0x02
+    LINE_TRACK = 0x03
+
+
+class LineTrackAction(IntEnum):
+    """Body of a LINE_TRACK (0x03) message sent by the BT link to the PI.
+
+    START asks the PI to begin line following; EMERGENCY_STOP asks it to stop
+    immediately.  The PI is expected to keep the emergency stop latched until
+    the next START, so a lost stop cannot be followed by silent motion.
+    """
+
+    START = 0x01
+    EMERGENCY_STOP = 0x02
 
 
 class Link(IntEnum):

@@ -13,6 +13,7 @@ from fusai_sdk.constants import (
     ArmState,
     Command,
     CustomMessageFlag,
+    LineTrackAction,
     Link,
     Mode,
     Owner,
@@ -138,6 +139,13 @@ def make_log_message(text: str) -> bytes:
     return encode_frame(
         Command.CUSTOM_MESSAGE,
         bytes((int(CustomMessageFlag.LOG),)) + text.encode("utf-8"),
+    )
+
+
+def make_line_track(action: LineTrackAction) -> bytes:
+    return encode_frame(
+        Command.CUSTOM_MESSAGE,
+        bytes((int(CustomMessageFlag.LINE_TRACK), int(action))),
     )
 
 
@@ -543,6 +551,76 @@ def test_request_puzzle_detail_writes_bt_frame() -> None:
     assert len(frames) == 1
     assert frames[0].cmd == Command.CUSTOM_MESSAGE
     assert frames[0].data == bytes((int(CustomMessageFlag.PUZZLE_DETAIL),))
+    close_client(client)
+
+
+def test_line_track_writes_bt_frames() -> None:
+    transport = FakeTransport()
+    client = open_client(transport, link=Link.BT)
+
+    client.start_line_tracking()
+    frames = transport.frames()
+    assert len(frames) == 1
+    assert frames[0].cmd == Command.CUSTOM_MESSAGE
+    assert frames[0].data == bytes(
+        (int(CustomMessageFlag.LINE_TRACK), int(LineTrackAction.START))
+    )
+
+    client.emergency_stop_line_tracking()
+    frames = transport.frames()
+    assert len(frames) == 2
+    assert frames[1].cmd == Command.CUSTOM_MESSAGE
+    assert frames[1].data == bytes(
+        (int(CustomMessageFlag.LINE_TRACK), int(LineTrackAction.EMERGENCY_STOP))
+    )
+    close_client(client)
+
+
+def test_line_track_is_rejected_on_pi_link() -> None:
+    transport = FakeTransport()
+    client = open_client(transport, link=Link.PI)
+
+    with pytest.raises(WrongLinkError):
+        client.start_line_tracking()
+    with pytest.raises(WrongLinkError):
+        client.emergency_stop_line_tracking()
+    assert transport.frames() == []
+    close_client(client)
+
+
+def test_line_track_rejects_unknown_action_before_write() -> None:
+    transport = FakeTransport()
+    client = open_client(transport, link=Link.BT)
+
+    with pytest.raises(ValueError):
+        client.send_line_track(0)
+    assert transport.frames() == []
+    close_client(client)
+
+
+def test_pi_receives_line_track_action() -> None:
+    transport = FakeTransport()
+    actions: List[LineTrackAction] = []
+    client = open_client(
+        transport,
+        link=Link.PI,
+        on_line_track=actions.append,
+    )
+
+    transport.feed(make_line_track(LineTrackAction.START))
+    deadline = time.monotonic() + 1.0
+    while not actions and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert actions == [LineTrackAction.START]
+
+    transport.feed(make_line_track(LineTrackAction.EMERGENCY_STOP))
+    deadline = time.monotonic() + 1.0
+    while len(actions) < 2 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert actions == [LineTrackAction.START, LineTrackAction.EMERGENCY_STOP]
+    # LINE_TRACK has its own typed path and must not leak into the generic
+    # LOG/opaque CUSTOM_MESSAGE channel.
+    assert client.custom_message is None
     close_client(client)
 
 

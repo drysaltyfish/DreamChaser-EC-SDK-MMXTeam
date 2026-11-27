@@ -36,6 +36,7 @@ from .constants import (
     CustomMessageFlag,
     ErrorCode,
     GimbalState,
+    LineTrackAction,
     Link,
     MAX_CUSTOM_MESSAGE_LEN,
     MAX_DATA_LEN,
@@ -93,6 +94,7 @@ from .messages import (
     decode_custom_message,
     decode_error,
     decode_gimbal_status,
+    decode_line_track,
     decode_nack_busy,
     decode_motor_status,
     decode_nack_seq_lost,
@@ -101,6 +103,7 @@ from .messages import (
     encode_custom_message,
     encode_get_arm_positions,
     encode_heartbeat,
+    encode_line_track,
     encode_puzzle_detail,
     encode_set_arm_angles,
     encode_set_delta,
@@ -112,7 +115,7 @@ from .messages import (
 )
 from .transport import SerialTransport, Transport
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 
 __all__ = [
     "ARM_JOINT_COUNT",
@@ -146,6 +149,7 @@ __all__ = [
     "GimbalStatus",
     "JacobianEstimator",
     "JacobianResult",
+    "LineTrackAction",
     "Link",
     "LinkStatus",
     "MAX_CUSTOM_MESSAGE_LEN",
@@ -198,6 +202,7 @@ __all__ = [
     "decode_custom_message",
     "decode_error",
     "decode_gimbal_status",
+    "decode_line_track",
     "decode_nack_busy",
     "decode_motor_status",
     "decode_nack_seq_lost",
@@ -207,6 +212,7 @@ __all__ = [
     "encode_frame",
     "encode_get_arm_positions",
     "encode_heartbeat",
+    "encode_line_track",
     "encode_puzzle_detail",
     "encode_set_arm_angles",
     "encode_set_delta",

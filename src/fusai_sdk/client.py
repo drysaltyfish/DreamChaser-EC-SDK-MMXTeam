@@ -30,7 +30,14 @@ import threading
 import time
 from typing import Any, Callable, Optional, Sequence, Tuple, Union
 
-from .constants import Command, CustomMessageFlag, DEFAULT_BAUDRATE, Link, Mode
+from .constants import (
+    Command,
+    CustomMessageFlag,
+    DEFAULT_BAUDRATE,
+    LineTrackAction,
+    Link,
+    Mode,
+)
 from .exceptions import (
     BusyError,
     CommandTimeout,
@@ -65,12 +72,14 @@ from .messages import (
     decode_custom_message,
     decode_error,
     decode_gimbal_status,
+    decode_line_track,
     decode_nack_busy,
     decode_motor_status,
     decode_nack_seq_lost,
     decode_puzzle_detail,
     decode_ready,
     encode_custom_message,
+    encode_line_track,
     encode_get_arm_positions,
     encode_heartbeat,
     encode_puzzle_detail,
@@ -93,6 +102,7 @@ ReadyCallback = Callable[[Ready], None]
 ErrorCallback = Callable[[ErrorEvent], None]
 MotorStatusCallback = Callable[[MotorStatus], None]
 CustomMessageCallback = Callable[[CustomMessage], None]
+LineTrackCallback = Callable[[LineTrackAction], None]
 PuzzleDetailCallback = Callable[[PuzzleDetail], None]
 PuzzleRequestCallback = Callable[[], Optional[PuzzleDetail]]
 
@@ -122,8 +132,10 @@ class FusaiClient:
     and its own serial port.
 
     CUSTOM_MESSAGE is relayed to the other link by the firmware.  A PI client
-    answers PUZZLE_DETAIL requests; a BT client sends them and receives the
-    response through on_puzzle_detail or wait_puzzle_detail().
+    answers PUZZLE_DETAIL requests and receives LINE_TRACK commands (start /
+    emergency stop line following) through on_line_track; a BT client sends
+    both and receives the PUZZLE_DETAIL response through on_puzzle_detail or
+    wait_puzzle_detail().
     """
 
     def __init__(
@@ -147,6 +159,7 @@ class FusaiClient:
         on_custom_message: Optional[CustomMessageCallback] = None,
         on_puzzle_detail: Optional[PuzzleDetailCallback] = None,
         on_puzzle_request: Optional[PuzzleRequestCallback] = None,
+        on_line_track: Optional[LineTrackCallback] = None,
         on_ready: Optional[ReadyCallback] = None,
         on_error: Optional[ErrorCallback] = None,
     ) -> None:
@@ -184,6 +197,7 @@ class FusaiClient:
         self._on_custom_message = on_custom_message
         self._on_puzzle_detail = on_puzzle_detail
         self._on_puzzle_request = on_puzzle_request
+        self._on_line_track = on_line_track
         self._on_ready = on_ready
         self._on_error = on_error
 
@@ -451,12 +465,23 @@ class FusaiClient:
         if message.flag == int(CustomMessageFlag.PUZZLE_DETAIL):
             self._handle_puzzle_message(message.data)
             return
+        if message.flag == int(CustomMessageFlag.LINE_TRACK):
+            self._handle_line_track(message.data)
+            return
 
         with self._condition:
             self._custom_message = message
             self._custom_message_seq += 1
             self._condition.notify_all()
         self._safe_callback(self._on_custom_message, message)
+
+    def _handle_line_track(self, body: bytes) -> None:
+        try:
+            action = decode_line_track(body)
+        except ProtocolError as exc:
+            _LOG.warning("invalid LINE_TRACK message: %s", exc)
+            return
+        self._safe_callback(self._on_line_track, action)
 
     def _handle_puzzle_message(self, body: bytes) -> None:
         if self._link == Link.PI:
@@ -1111,6 +1136,31 @@ class FusaiClient:
         if self._link != Link.BT:
             raise WrongLinkError(int(Command.CUSTOM_MESSAGE), int(self._link))
         self.send_custom_message(CustomMessageFlag.PUZZLE_DETAIL, b"")
+
+    def send_line_track(self, action: Union[int, LineTrackAction]) -> None:
+        """Send LINE_TRACK (0x03) from the BT link to the PI.
+
+        The firmware relays the message unchanged.  Like every CUSTOM_MESSAGE
+        it is fire-and-forget: no ACK and no retry, so callers that need a
+        guarantee must retry the command themselves.
+        """
+
+        command = int(Command.CUSTOM_MESSAGE)
+        if self._link != Link.BT:
+            raise WrongLinkError(command, int(self._link))
+        self.send_custom_message(
+            CustomMessageFlag.LINE_TRACK, encode_line_track(action)
+        )
+
+    def start_line_tracking(self) -> None:
+        """Ask the PI to start line following (BT link only)."""
+
+        self.send_line_track(LineTrackAction.START)
+
+    def emergency_stop_line_tracking(self) -> None:
+        """Ask the PI to stop line following immediately (BT link only)."""
+
+        self.send_line_track(LineTrackAction.EMERGENCY_STOP)
 
     # ------------------------------------------------------------------
     # state waits and snapshots
